@@ -30,7 +30,7 @@ struct ContentView: View {
             VStack(spacing: 10) {
                 topStatusBar
                 trackpadArea(height: trackpadHeight)
-                clipboardButtons.frame(height: shortcutHeight)
+                shortcutButtons.frame(height: shortcutHeight)
                 bottomPhysicalButtons
             }
             .padding(.horizontal, 12)
@@ -93,9 +93,8 @@ struct ContentView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(discovery.isScanning ? accentBlue : .white.opacity(0.8))
                         .frame(width: 30, height: 28)
-                        .background(Color.white.opacity(0.07))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+                .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8))
                 .accessibilityLabel("重新扫描局域网电脑")
 
                 Button {
@@ -112,13 +111,8 @@ struct ContentView: View {
                     .foregroundColor(.white.opacity(0.92))
                     .padding(.horizontal, 10)
                     .frame(height: 28)
-                    .background(accentBlue.opacity(0.24))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(accentBlue.opacity(0.5), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+                .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8, tint: accentBlue))
             }
 
             // 第二行：自动发现到的局域网电脑快捷胶囊列表
@@ -144,9 +138,8 @@ struct ContentView: View {
                             .foregroundColor(.white.opacity(0.65))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.05))
-                            .clipShape(Capsule())
                         }
+                        .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13))
                     } else {
                         ForEach(discovery.hosts) { host in
                             let isSelected = client.connectionState.isConnected && client.connectedHostIP == host.ip
@@ -167,13 +160,8 @@ struct ContentView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(isSelected ? Color.green.opacity(0.18) : Color.white.opacity(0.07))
-                                .overlay(
-                                    Capsule()
-                                        .stroke(isSelected ? Color.green.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1)
-                                )
-                                .clipShape(Capsule())
                             }
+                            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13, tint: isSelected ? .green : nil))
                         }
                     }
                 }
@@ -293,28 +281,28 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var clipboardButtons: some View {
+    private var shortcutButtons: some View {
         HStack(spacing: 10) {
-            clipboardButton("复制", icon: "doc.on.doc", action: client.sendCopy)
-            clipboardButton("粘贴", icon: "doc.on.clipboard", action: client.sendPaste)
+            shortcutButton("复制", icon: "doc.on.doc", action: client.sendCopy)
+            shortcutButton("粘贴", icon: "doc.on.clipboard", action: client.sendPaste)
+            shortcutButton("删除", icon: "delete.left", action: client.sendBackspace)
+                .accessibilityHint("删除光标左侧的字符或当前选中的内容")
         }
         .disabled(!client.connectionState.isConnected)
         .opacity(client.connectionState.isConnected ? 1 : 0.45)
     }
 
-    private func clipboardButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func shortcutButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button {
-            triggerLightHaptic()
+            triggerMediumHaptic()
             action()
         } label: {
             Label(title, systemImage: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.white.opacity(0.88))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(cardColor, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(borderColor))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 14))
     }
 
     // MARK: - 底部物理风格按键区（左键 · 拖拽锁定 · 右键）
@@ -327,7 +315,7 @@ struct ContentView: View {
                 isHighlighted: client.isLeftButtonHeld || client.isDragLocked,
                 highlightColor: client.isDragLocked ? dragAmber : accentBlue,
                 onPressDown: {
-                    triggerLightHaptic()
+                    triggerMediumHaptic()
                     if client.isDragLocked {
                         client.toggleDragLock()
                     } else {
@@ -350,22 +338,11 @@ struct ContentView: View {
                     Text(client.isDragLocked ? "释放拖拽" : "拖拽锁定")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                .foregroundColor(client.isDragLocked ? Color.black : Color.white.opacity(0.88))
+                .foregroundColor(Color.white.opacity(0.92))
                 .frame(width: 84)
                 .frame(maxHeight: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(client.isDragLocked ? dragAmber : cardColor)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(
-                            client.isDragLocked ? dragAmber : borderColor,
-                            lineWidth: 1.2
-                        )
-                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 16, tint: client.isDragLocked ? dragAmber : nil))
 
             PhysicalMouseButton(
                 title: "右键",
@@ -373,7 +350,7 @@ struct ContentView: View {
                 isHighlighted: client.isRightButtonHeld,
                 highlightColor: accentBlue,
                 onPressDown: {
-                    triggerLightHaptic()
+                    triggerMediumHaptic()
                     client.sendRightDown()
                 },
                 onPressUp: {
@@ -488,7 +465,55 @@ struct ContentView: View {
     }
 }
 
-/// 物理按压风格鼠标按键：按下即触发 down，松手即触发 up，自带按压视觉与高光反馈
+private struct TouchpadGlassButtonStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+    var tint: Color? = nil
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.modifier(TouchpadGlassSurface(
+            cornerRadius: cornerRadius, tint: tint, isPressed: configuration.isPressed
+        ))
+    }
+}
+
+private struct TouchpadGlassSurface: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let cornerRadius: CGFloat
+    let tint: Color?
+    let isPressed: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        glass(content, in: shape)
+            .overlay(shape.strokeBorder(isPressed ? Color.white.opacity(0.55) : Color.clear))
+            .scaleEffect(isPressed && !reduceMotion ? 0.96 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isPressed)
+            .contentShape(shape)
+    }
+
+    @ViewBuilder
+    private func glass(_ content: Content, in shape: RoundedRectangle) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(tint).interactive(), in: shape)
+        } else {
+            frosted(content, in: shape)
+        }
+        #else
+        frosted(content, in: shape)
+        #endif
+    }
+
+    private func frosted(_ content: Content, in shape: RoundedRectangle) -> some View {
+        content
+            .background(.ultraThinMaterial, in: shape)
+            .background(shape.fill((tint ?? .white).opacity(0.2)))
+            .overlay(shape.strokeBorder((tint ?? .white).opacity(0.32)))
+    }
+}
+
+/// 鼠标按键：按下即发送 down，松手即发送 up。
 private struct PhysicalMouseButton: View {
     let title: String
     let subtitle: String?
@@ -498,9 +523,6 @@ private struct PhysicalMouseButton: View {
     let onPressUp: () -> Void
 
     @State private var isPressed = false
-
-    private let baseBg = Color(red: 0.106, green: 0.129, blue: 0.173)
-    private let pressedBg = Color(red: 0.155, green: 0.195, blue: 0.265)
 
     var body: some View {
         VStack(spacing: 2) {
@@ -514,20 +536,9 @@ private struct PhysicalMouseButton: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isPressed ? pressedBg : baseBg)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(
-                    (isPressed || isHighlighted) ? highlightColor.opacity(0.85) : Color.white.opacity(0.09),
-                    lineWidth: (isPressed || isHighlighted) ? 1.6 : 1
-                )
-        )
-        .scaleEffect(isPressed ? 0.975 : 1.0)
-        .animation(.easeOut(duration: 0.08), value: isPressed)
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .modifier(TouchpadGlassSurface(
+            cornerRadius: 16, tint: isHighlighted || isPressed ? highlightColor : nil, isPressed: isPressed
+        ))
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
