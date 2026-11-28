@@ -36,6 +36,11 @@ APP_VERSION = "1.0.0"
 # ============================================================================
 
 INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+VK_CONTROL = 0x11
+VK_C = 0x43
+VK_V = 0x56
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -143,6 +148,32 @@ class WindowsMouseController:
             if self._on_send_error is not None:
                 self._on_send_error(sent, count, err)
         return sent
+
+    @staticmethod
+    def _make_key_input(virtual_key: int, flags: int = 0) -> INPUT:
+        inp = INPUT()
+        inp.type = INPUT_KEYBOARD
+        inp.ki.wVk = virtual_key
+        inp.ki.dwFlags = flags
+        return inp
+
+    def _send_control_shortcut(self, virtual_key: int) -> None:
+        control_up = self._make_key_input(VK_CONTROL, KEYEVENTF_KEYUP)
+        key_up = self._make_key_input(virtual_key, KEYEVENTF_KEYUP)
+        with self._state_lock:
+            sent = self._send_inputs(
+                self._make_key_input(VK_CONTROL), self._make_key_input(virtual_key), key_up, control_up
+            )
+            if sent == 2:
+                self._send_inputs(key_up, control_up)
+            elif sent in (1, 3):
+                self._send_inputs(control_up)
+
+    def copy(self) -> None:
+        self._send_control_shortcut(VK_C)
+
+    def paste(self) -> None:
+        self._send_control_shortcut(VK_V)
 
     def move(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
@@ -774,6 +805,10 @@ class WifiMouseServer:
         elif cmd == "middle_click":
             self.tcp_click_count += 1
             self.mouse.middle_click()
+        elif cmd == "copy":
+            self.mouse.copy()
+        elif cmd == "paste":
+            self.mouse.paste()
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
         elif cmd == "hello":
