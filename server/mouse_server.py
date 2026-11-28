@@ -29,7 +29,7 @@ UDP_DISCOVER_PORT = 50002
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ============================================================================
 # Windows 原生 SendInput 鼠标模拟（user32.dll）
@@ -38,6 +38,7 @@ APP_VERSION = "1.0.0"
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+VK_BACK = 0x08
 VK_CONTROL = 0x11
 VK_C = 0x43
 VK_V = 0x56
@@ -174,6 +175,12 @@ class WindowsMouseController:
 
     def paste(self) -> None:
         self._send_control_shortcut(VK_V)
+
+    def backspace(self) -> None:
+        key_up = self._make_key_input(VK_BACK, KEYEVENTF_KEYUP)
+        with self._state_lock:
+            if self._send_inputs(self._make_key_input(VK_BACK), key_up) == 1:
+                self._send_inputs(key_up)
 
     def move(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
@@ -809,6 +816,8 @@ class WifiMouseServer:
             self.mouse.copy()
         elif cmd == "paste":
             self.mouse.paste()
+        elif cmd == "backspace":
+            self.mouse.backspace()
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
         elif cmd == "hello":
