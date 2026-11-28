@@ -228,6 +228,16 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("middle_click")
     }
 
+    func sendCopy() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("copy")
+    }
+
+    func sendPaste() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("paste")
+    }
+
     func toggleDragLock() {
         if isDragLocked {
             isDragLocked = false
