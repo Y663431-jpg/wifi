@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# macOS / Xcode
+.DS_Store
+ios/*.xcodeproj/
+ios/build/
+ios/DerivedData/
+*.ipa
+*.xcarchive
+
+# Logs & temp
+*.log
+*.tmp

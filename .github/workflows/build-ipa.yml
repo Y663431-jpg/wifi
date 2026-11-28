@@ -1,0 +1,64 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Compile WifiTouchMouse.ipa
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode environment
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project WifiTouchMouse.xcodeproj \
+            -scheme WifiTouchMouse \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package WifiTouchMouse.ipa
+        run: |
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/WifiTouchMouse.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: $APP_PATH not found!"
+            exit 1
+          fi
+          rm -rf Payload WifiTouchMouse.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/WifiTouchMouse.app
+          zip -r -y WifiTouchMouse.ipa Payload
+          ls -lh WifiTouchMouse.ipa
+
+      - name: Upload WifiTouchMouse.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WifiTouchMouse-ipa
+          path: WifiTouchMouse.ipa
+          retention-days: 30
