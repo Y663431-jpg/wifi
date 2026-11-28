@@ -24,11 +24,13 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             let totalHeight = geo.size.height
-            let trackpadHeight = max(totalHeight * 0.68, 280)
+            let shortcutHeight: CGFloat = 44
+            let trackpadHeight = max(totalHeight * 0.68, 280) - shortcutHeight - 10
 
             VStack(spacing: 10) {
                 topStatusBar
                 trackpadArea(height: trackpadHeight)
+                clipboardButtons.frame(height: shortcutHeight)
                 bottomPhysicalButtons
             }
             .padding(.horizontal, 12)
@@ -289,6 +291,30 @@ struct ContentView: View {
         }
         .frame(height: height)
         .frame(maxWidth: .infinity)
+    }
+
+    private var clipboardButtons: some View {
+        HStack(spacing: 10) {
+            clipboardButton("复制", icon: "doc.on.doc", action: client.sendCopy)
+            clipboardButton("粘贴", icon: "doc.on.clipboard", action: client.sendPaste)
+        }
+        .disabled(!client.connectionState.isConnected)
+        .opacity(client.connectionState.isConnected ? 1 : 0.45)
+    }
+
+    private func clipboardButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            triggerLightHaptic()
+            action()
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white.opacity(0.88))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(cardColor, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(borderColor))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 底部物理风格按键区（左键 · 拖拽锁定 · 右键）
