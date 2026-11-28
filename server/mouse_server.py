@@ -103,6 +103,9 @@ class WindowsMouseController:
         self._state_lock = threading.Lock()
         self.left_down_state = False
         self.right_down_state = False
+        self.send_fail_count = 0
+        self.last_send_error = 0
+        self._on_send_error = None
         self._user32 = None
 
         if not self.dry_run:
@@ -131,7 +134,15 @@ class WindowsMouseController:
             return len(inputs)
         count = len(inputs)
         arr = (INPUT * count)(*inputs)
-        return self._user32.SendInput(count, arr, ctypes.sizeof(INPUT))
+        ctypes.set_last_error(0)
+        sent = self._user32.SendInput(count, arr, ctypes.sizeof(INPUT))
+        if sent != count:
+            err = ctypes.get_last_error()
+            self.send_fail_count += 1
+            self.last_send_error = err
+            if self._on_send_error is not None:
+                self._on_send_error(sent, count, err)
+        return sent
 
     def move(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
@@ -417,8 +428,25 @@ class WifiMouseServer:
         self.connected_device_name = None
         self.last_activity_ts = 0.0
         self.packet_count = 0
+        self.udp_move_count = 0
+        self.udp_raw_count = 0
+        self.tcp_click_count = 0
+        self._last_send_err_log_ts = 0.0
         self.active_tcp_conn = None
         self.status_log = queue.Queue(maxsize=200)
+        self.mouse._on_send_error = self._handle_send_error
+
+    def _handle_send_error(self, sent: int, expected: int, err: int) -> None:
+        now = time.time()
+        if now - self._last_send_err_log_ts < 5.0:
+            return
+        self._last_send_err_log_ts = now
+        if err == 5:
+            self._log(
+                f"警告：SendInput 被系统拒绝（错误码 5），可能是当前前台窗口为管理员权限或服务未在桌面会话运行"
+            )
+        else:
+            self._log(f"警告：SendInput 注入失败（返回 {sent}/{expected}，错误码 {err}）")
 
     def _log(self, msg: str) -> None:
         timestamp = time.strftime("%H:%M:%S")
@@ -566,11 +594,14 @@ class WifiMouseServer:
             if not data:
                 continue
 
+            self.udp_raw_count += 1
+
             try:
                 text = data.decode("utf-8", errors="ignore").strip()
                 if not text:
                     continue
 
+                handled = False
                 if text[0] == "{":
                     msg = json.loads(text)
                     msg_type = msg.get("t") or msg.get("type")
@@ -578,22 +609,30 @@ class WifiMouseServer:
                         dx = int(round(float(msg.get("x", msg.get("dx", 0)))))
                         dy = int(round(float(msg.get("y", msg.get("dy", 0)))))
                         self.mouse.move(dx, dy)
+                        handled = True
                     elif msg_type in ("s", "scroll"):
                         dy = int(round(float(msg.get("dy", msg.get("y", 0)))))
                         self.mouse.scroll(dy)
+                        handled = True
                     elif msg_type in ("h", "hscroll"):
                         dx = int(round(float(msg.get("dx", msg.get("x", 0)))))
                         self.mouse.hscroll(dx)
+                        handled = True
                 else:
                     # 兼容极简文本指令：m dx dy / s dy / h dx
                     parts = text.split()
                     if len(parts) >= 3 and parts[0] == "m":
-                        self.mouse.move(int(float(parts[1])), int(float(parts[2])))
+                        self.mouse.move(int(round(float(parts[1]))), int(round(float(parts[2]))))
+                        handled = True
                     elif len(parts) >= 2 and parts[0] == "s":
-                        self.mouse.scroll(int(float(parts[1])))
+                        self.mouse.scroll(int(round(float(parts[1]))))
+                        handled = True
                     elif len(parts) >= 2 and parts[0] == "h":
-                        self.mouse.hscroll(int(float(parts[1])))
+                        self.mouse.hscroll(int(round(float(parts[1]))))
+                        handled = True
 
+                if handled:
+                    self.udp_move_count += 1
                 self.packet_count += 1
                 self.last_activity_ts = time.time()
             except Exception:
@@ -712,20 +751,28 @@ class WifiMouseServer:
         self.last_activity_ts = time.time()
 
         if cmd == "left_click":
+            self.tcp_click_count += 1
             self.mouse.left_click()
         elif cmd == "left_double_click":
+            self.tcp_click_count += 1
             self.mouse.left_double_click()
         elif cmd == "left_down":
+            self.tcp_click_count += 1
             self.mouse.left_down()
         elif cmd == "left_up":
+            self.tcp_click_count += 1
             self.mouse.left_up()
         elif cmd == "right_click":
+            self.tcp_click_count += 1
             self.mouse.right_click()
         elif cmd == "right_down":
+            self.tcp_click_count += 1
             self.mouse.right_down()
         elif cmd == "right_up":
+            self.tcp_click_count += 1
             self.mouse.right_up()
         elif cmd == "middle_click":
+            self.tcp_click_count += 1
             self.mouse.middle_click()
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
@@ -750,6 +797,11 @@ class WifiMouseServer:
                 "left_down": self.mouse.left_down_state,
                 "right_down": self.mouse.right_down_state,
                 "packet_count": self.packet_count,
+                "udp_move_count": self.udp_move_count,
+                "udp_raw_count": self.udp_raw_count,
+                "tcp_click_count": self.tcp_click_count,
+                "send_fail_count": self.mouse.send_fail_count,
+                "last_send_error": self.mouse.last_send_error,
                 "last_activity_ts": self.last_activity_ts,
             }
 
@@ -802,9 +854,20 @@ class DarkStatusWindow:
         self.root = tk.Tk()
         self.root.title("无线触控板 · Windows 接收端")
         self.root.configure(bg=self.BG)
-        self.root.geometry("460x490")
-        self.root.minsize(430, 460)
+        win_w, win_h = 460, 560
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        pos_x = max((screen_w - win_w) // 2, 0)
+        pos_y = max((screen_h - win_h) // 2, 0)
+        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.root.minsize(430, 520)
         self.root.resizable(False, False)
+
+        # 启动时短暂置顶并提至前台，避免被其他窗口遮挡
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(600, lambda: self.root.attributes("-topmost", False))
 
         # 设置窗口标题栏在 Windows 10/11 上使用深色模式
         self._apply_windows_dark_titlebar()
@@ -979,12 +1042,75 @@ class DarkStatusWindow:
 
         self.state_label = tk.Label(
             conn_card,
-            text="按键状态：正常   |   累计接收指令：0",
+            text="按键状态：正常   |   总指令：0",
             font=(font_family, 9),
             fg=self.TEXT_SECONDARY,
             bg=self.CARD_BG,
         )
-        self.state_label.pack(anchor="w", pady=(6, 0))
+        self.state_label.pack(anchor="w", pady=(6, 8))
+
+        # 实时收包计数器（区分 UDP 移动/滚轮 与 TCP 点击）
+        counter_row = tk.Frame(conn_card, bg=self.CARD_BG)
+        counter_row.pack(fill="x")
+
+        udp_box = tk.Frame(
+            counter_row,
+            bg="#11151E",
+            highlightbackground=self.CARD_BORDER,
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        udp_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Label(
+            udp_box,
+            text="UDP 移动/滚轮包 (50000)",
+            font=(font_family, 8),
+            fg=self.TEXT_SECONDARY,
+            bg="#11151E",
+        ).pack(anchor="w")
+        self.udp_count_label = tk.Label(
+            udp_box,
+            text="0",
+            font=("Consolas", 14, "bold"),
+            fg=self.ACCENT,
+            bg="#11151E",
+        )
+        self.udp_count_label.pack(anchor="w", pady=(2, 0))
+
+        tcp_box = tk.Frame(
+            counter_row,
+            bg="#11151E",
+            highlightbackground=self.CARD_BORDER,
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        tcp_box.pack(side="right", fill="x", expand=True, padx=(6, 0))
+        tk.Label(
+            tcp_box,
+            text="TCP 点击/按键包 (50001)",
+            font=(font_family, 8),
+            fg=self.TEXT_SECONDARY,
+            bg="#11151E",
+        ).pack(anchor="w")
+        self.tcp_count_label = tk.Label(
+            tcp_box,
+            text="0",
+            font=("Consolas", 14, "bold"),
+            fg=self.SUCCESS,
+            bg="#11151E",
+        )
+        self.tcp_count_label.pack(anchor="w", pady=(2, 0))
+
+        self.inject_warn_label = tk.Label(
+            conn_card,
+            text="",
+            font=(font_family, 8),
+            fg=self.DANGER,
+            bg=self.CARD_BG,
+        )
+        self.inject_warn_label.pack(anchor="w", pady=(4, 0))
 
         # 卡片 3：日志简报
         log_card = tk.Frame(
@@ -1116,9 +1242,20 @@ class DarkStatusWindow:
         drag_text = "左键按住/拖拽中" if snap["left_down"] else "正常"
         drag_color = self.WARNING if snap["left_down"] else self.TEXT_SECONDARY
         self.state_label.configure(
-            text=f"按键状态：{drag_text}   |   累计接收指令：{snap['packet_count']}",
+            text=f"按键状态：{drag_text}   |   累计指令：{snap['packet_count']}",
             fg=drag_color,
         )
+        self.udp_count_label.configure(text=str(snap["udp_move_count"]))
+        self.tcp_count_label.configure(text=str(snap["tcp_click_count"]))
+
+        if snap["send_fail_count"] > 0:
+            err_code = snap["last_send_error"]
+            hint = "（权限不足/管理员窗口拦截）" if err_code == 5 else f"（错误码 {err_code}）"
+            self.inject_warn_label.configure(
+                text=f"⚠ 光标注入失败 {snap['send_fail_count']} 次{hint}"
+            )
+        else:
+            self.inject_warn_label.configure(text="")
 
         # 刷新日志队列
         while True:
@@ -1128,7 +1265,7 @@ class DarkStatusWindow:
                 break
             self._append_log(line)
 
-        self.root.after(200, self._poll_status)
+        self.root.after(150, self._poll_status)
 
     def _on_close(self) -> None:
         self.server.stop()

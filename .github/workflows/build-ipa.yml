@@ -43,6 +43,31 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             clean build
 
+      - name: Verify AppIcon and Assets.car in .app
+        run: |
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/WifiTouchMouse.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: $APP_PATH not found!"
+            exit 1
+          fi
+          echo "=== Compiled asset files in .app ==="
+          ls -lh "$APP_PATH"/Assets.car "$APP_PATH"/AppIcon* 2>/dev/null || true
+          echo "=== Info.plist CFBundleIcons ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP_PATH/Info.plist" || true
+          if [ ! -f "$APP_PATH/Assets.car" ]; then
+            echo "Error: Assets.car was not compiled into $APP_PATH!"
+            exit 1
+          fi
+          if ! ls "$APP_PATH"/AppIcon*.png >/dev/null 2>&1; then
+            echo "Error: No compiled AppIcon*.png found in $APP_PATH!"
+            exit 1
+          fi
+          if ! /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
+            echo "Error: CFBundleIcons missing from compiled Info.plist!"
+            exit 1
+          fi
+          echo "AppIcon verification passed!"
+
       - name: Package WifiTouchMouse.ipa
         run: |
           APP_PATH="ios/build/Build/Products/Release-iphoneos/WifiTouchMouse.app"
