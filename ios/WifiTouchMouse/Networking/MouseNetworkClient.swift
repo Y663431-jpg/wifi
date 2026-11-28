@@ -238,6 +238,11 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("paste")
     }
 
+    func sendBackspace() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("backspace")
+    }
+
     func toggleDragLock() {
         if isDragLocked {
             isDragLocked = false
