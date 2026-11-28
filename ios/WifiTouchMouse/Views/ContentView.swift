@@ -285,11 +285,21 @@ struct ContentView: View {
         HStack(spacing: 10) {
             shortcutButton("复制", icon: "doc.on.doc", action: client.sendCopy)
             shortcutButton("粘贴", icon: "doc.on.clipboard", action: client.sendPaste)
-            shortcutButton("删除", icon: "delete.left", action: client.sendBackspace)
+            deleteButton
                 .accessibilityHint("删除光标左侧的字符或当前选中的内容")
         }
         .disabled(!client.connectionState.isConnected)
         .opacity(client.connectionState.isConnected ? 1 : 0.45)
+    }
+
+    @ViewBuilder
+    private var deleteButton: some View {
+        if #available(iOS 17.0, *) {
+            shortcutButton("删除", icon: "delete.left", action: client.sendBackspace)
+                .buttonRepeatBehavior(.enabled)
+        } else {
+            shortcutButton("删除", icon: "delete.left", action: client.sendBackspace)
+        }
     }
 
     private func shortcutButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
