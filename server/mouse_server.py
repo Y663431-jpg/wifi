@@ -17,6 +17,7 @@ import os
 import platform
 import queue
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -874,6 +875,573 @@ def enable_windows_dpi_awareness() -> None:
                 pass
 
 
+# ============================================================================
+# Windows 原生系统托盘图标（纯 ctypes，零第三方依赖）
+# ============================================================================
+
+
+def _find_app_icon_path() -> str:
+    """查找项目或打包目录中的 app_icon.ico。"""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "app_icon.ico"))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates.extend([
+        os.path.join(script_dir, "app_icon.ico"),
+        os.path.join(os.path.dirname(script_dir), "app_icon.ico"),
+        os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "app_icon.ico"),
+    ])
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def _create_fallback_hicon_bytes(size: int = 32) -> bytes:
+    """生成 32x32 32-bit BGRA 内存图标（深海蓝圆角底 + 冰蓝光标箭头，零外部依赖）。"""
+    # BITMAPINFOHEADER (40 bytes), biHeight = size * 2 (XOR + AND mask)
+    header = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        size,
+        size * 2,
+        1,
+        32,
+        0,
+        size * size * 4,
+        0,
+        0,
+        0,
+        0,
+    )
+
+    # 简单多边形点内判断（冰蓝光标箭头）
+    arrow = [
+        (9.5, 6.5),
+        (24.0, 18.5),
+        (17.5, 19.0),
+        (20.5, 25.0),
+        (17.2, 26.5),
+        (14.2, 20.5),
+        (9.5, 23.5),
+    ]
+
+    def _point_in_poly(px: float, py: float, poly: list) -> bool:
+        inside = False
+        j = len(poly) - 1
+        for i in range(len(poly)):
+            xi, yi = poly[i]
+            xj, yj = poly[j]
+            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-9) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    # DIB 像素按自底向上存储（BGRA）
+    pixels = bytearray(size * size * 4)
+    radius = 7.0
+    half = size / 2.0
+    for y in range(size):
+        dib_y = size - 1 - y
+        for x in range(size):
+            # 圆角矩形 SDF
+            dx = abs((x + 0.5) - half) - (half - 1.5 - radius)
+            dy = abs((y + 0.5) - half) - (half - 1.5 - radius)
+            dist = ((max(dx, 0.0) ** 2 + max(dy, 0.0) ** 2) ** 0.5) + min(max(dx, dy), 0.0) - radius
+            idx = (dib_y * size + x) * 4
+            if dist > 0.75:
+                # 透明背景
+                continue
+
+            alpha = 255 if dist <= -0.5 else int(max(0.0, min(1.0, (0.75 - dist) / 1.25)) * 255)
+            # 深海蓝底 + 亮冰蓝描边 + 冰蓝箭头
+            if _point_in_poly(x + 0.5, y + 0.5, arrow):
+                r, g, b = 166, 234, 255
+            elif dist >= -2.1:
+                r, g, b = 120, 212, 255
+            else:
+                t = (x + y) / (2.0 * size)
+                r = int(14 + 18 * t)
+                g = int(28 + 32 * t)
+                b = int(58 + 56 * t)
+
+            pixels[idx] = b
+            pixels[idx + 1] = g
+            pixels[idx + 2] = r
+            pixels[idx + 3] = alpha
+
+    # AND mask: 每行按 32-bit 对齐，全 0 表示完全由 32-bit Alpha 控制透明
+    row_bytes = ((size + 31) // 32) * 4
+    and_mask = bytes(row_bytes * size)
+    return header + bytes(pixels) + and_mask
+
+
+class WindowsTrayIcon:
+    """Windows 原生系统托盘图标：支持左键恢复窗口、右键菜单、动态提示与气泡通知。"""
+
+    WM_NULL = 0x0000
+    WM_DESTROY = 0x0002
+    WM_CLOSE = 0x0010
+    WM_CONTEXTMENU = 0x007B
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_RBUTTONUP = 0x0205
+    WM_APP = 0x8000
+    WM_TRAYICON = WM_APP + 1
+
+    NIM_ADD = 0x00000000
+    NIM_MODIFY = 0x00000001
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+    NIF_INFO = 0x00000010
+    NIIF_INFO = 0x00000001
+
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x00000010
+    LR_DEFAULTSIZE = 0x00000040
+    IDI_APPLICATION = 32512
+
+    MF_STRING = 0x00000000
+    MF_SEPARATOR = 0x00000800
+    TPM_LEFTALIGN = 0x0000
+    TPM_BOTTOMALIGN = 0x0020
+    TPM_RIGHTBUTTON = 0x0002
+    TPM_RETURNCMD = 0x0100
+
+    ID_SHOW = 1001
+    ID_COPY_IP = 1002
+    ID_RELEASE = 1003
+    ID_EXIT = 1004
+
+    def __init__(
+        self,
+        tooltip: str,
+        on_show,
+        on_copy_ip,
+        on_release_keys,
+        on_exit,
+    ):
+        self._tooltip = tooltip[:127]
+        self._on_show = on_show
+        self._on_copy_ip = on_copy_ip
+        self._on_release_keys = on_release_keys
+        self._on_exit = on_exit
+
+        self._hwnd = None
+        self._hicon = None
+        self._owns_hicon = False
+        self._class_name = f"WifiTouchMouseTray_{os.getpid()}_{id(self)}"
+        self._wndproc_ref = None
+        self._taskbar_created_msg = 0
+        self._ready_event = threading.Event()
+        self._started = False
+        self._stopped = False
+        self._thread = None
+
+        self._user32 = None
+        self._shell32 = None
+        self._kernel32 = None
+        self._nid_cls = None
+        self._point_cls = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._started and not self._stopped and self._hwnd is not None
+
+    def start(self, timeout: float = 2.0) -> bool:
+        if platform.system() != "Windows":
+            return False
+        if self._thread is not None:
+            return self.is_running
+        self._thread = threading.Thread(target=self._run_loop, name="Win32-Tray", daemon=True)
+        self._thread.start()
+        self._ready_event.wait(timeout=timeout)
+        return self.is_running
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        hwnd = self._hwnd
+        if hwnd and self._user32 is not None:
+            try:
+                self._user32.PostMessageW(hwnd, self.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def update_tooltip(self, tooltip: str) -> None:
+        self._tooltip = tooltip[:127]
+        if not self.is_running or self._shell32 is None or self._nid_cls is None:
+            return
+        try:
+            nid = self._nid_cls()
+            nid.cbSize = ctypes.sizeof(self._nid_cls)
+            nid.hWnd = self._hwnd
+            nid.uID = 1
+            nid.uFlags = self.NIF_TIP
+            nid.szTip = self._tooltip
+            self._shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
+        except Exception:
+            pass
+
+    def show_balloon(self, title: str, message: str) -> None:
+        if not self.is_running or self._shell32 is None or self._nid_cls is None:
+            return
+        try:
+            nid = self._nid_cls()
+            nid.cbSize = ctypes.sizeof(self._nid_cls)
+            nid.hWnd = self._hwnd
+            nid.uID = 1
+            nid.uFlags = self.NIF_INFO
+            nid.szInfoTitle = title[:63]
+            nid.szInfo = message[:255]
+            nid.dwInfoFlags = self.NIIF_INFO
+            self._shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
+        except Exception:
+            pass
+
+    def _init_win32_apis(self) -> None:
+        from ctypes import wintypes
+
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", wintypes.HICON),
+            ]
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT),
+                ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128),
+                ("dwState", wintypes.DWORD),
+                ("dwStateMask", wintypes.DWORD),
+                ("szInfo", wintypes.WCHAR * 256),
+                ("uVersion", wintypes.UINT),
+                ("szInfoTitle", wintypes.WCHAR * 64),
+                ("dwInfoFlags", wintypes.DWORD),
+                ("guidItem", GUID),
+                ("hBalloonIcon", wintypes.HICON),
+            ]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        class MSG(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("message", wintypes.UINT),
+                ("wParam", wintypes.WPARAM),
+                ("lParam", wintypes.LPARAM),
+                ("time", wintypes.DWORD),
+                ("pt", POINT),
+            ]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+        user32.RegisterClassExW.argtypes = (ctypes.POINTER(WNDCLASSEXW),)
+        user32.RegisterClassExW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = (wintypes.LPCWSTR, wintypes.HINSTANCE)
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.CreateWindowExW.argtypes = (
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        )
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.DestroyWindow.argtypes = (wintypes.HWND,)
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.DefWindowProcW.restype = LRESULT
+        user32.GetMessageW.argtypes = (ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = (ctypes.POINTER(MSG),)
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = (ctypes.POINTER(MSG),)
+        user32.DispatchMessageW.restype = LRESULT
+        user32.PostQuitMessage.argtypes = (ctypes.c_int,)
+        user32.PostQuitMessage.restype = None
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.RegisterWindowMessageW.argtypes = (wintypes.LPCWSTR,)
+        user32.RegisterWindowMessageW.restype = wintypes.UINT
+        user32.LoadImageW.argtypes = (
+            wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        )
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.LoadIconW.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+        user32.LoadIconW.restype = wintypes.HICON
+        user32.CreateIconFromResourceEx.argtypes = (
+            ctypes.c_char_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        )
+        user32.CreateIconFromResourceEx.restype = wintypes.HICON
+        user32.DestroyIcon.argtypes = (wintypes.HICON,)
+        user32.DestroyIcon.restype = wintypes.BOOL
+        user32.CreatePopupMenu.argtypes = ()
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = (wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR)
+        user32.AppendMenuW.restype = wintypes.BOOL
+        user32.SetMenuDefaultItem.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.UINT)
+        user32.SetMenuDefaultItem.restype = wintypes.BOOL
+        user32.TrackPopupMenu.argtypes = (
+            wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+        )
+        user32.TrackPopupMenu.restype = wintypes.BOOL
+        user32.DestroyMenu.argtypes = (wintypes.HMENU,)
+        user32.DestroyMenu.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetCursorPos.argtypes = (ctypes.POINTER(POINT),)
+        user32.GetCursorPos.restype = wintypes.BOOL
+
+        shell32.Shell_NotifyIconW.argtypes = (wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW))
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+        shell32.ExtractIconExW.argtypes = (
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+            ctypes.POINTER(wintypes.HICON),
+            ctypes.POINTER(wintypes.HICON),
+            wintypes.UINT,
+        )
+        shell32.ExtractIconExW.restype = wintypes.UINT
+
+        self._user32 = user32
+        self._shell32 = shell32
+        self._kernel32 = kernel32
+        self._wndproc_type = WNDPROC
+        self._wndclass_cls = WNDCLASSEXW
+        self._nid_cls = NOTIFYICONDATAW
+        self._point_cls = POINT
+        self._msg_cls = MSG
+
+    def _load_tray_icon(self):
+        from ctypes import wintypes
+
+        # 1. 优先加载项目或打包目录自带的 app_icon.ico
+        ico_path = _find_app_icon_path()
+        if ico_path:
+            hicon = self._user32.LoadImageW(
+                None,
+                ico_path,
+                self.IMAGE_ICON,
+                32,
+                32,
+                self.LR_LOADFROMFILE,
+            )
+            if hicon:
+                self._owns_hicon = True
+                return hicon
+
+        # 2. 若以 PyInstaller 单文件 exe 运行，直接提取 exe 内置的高清图标
+        if getattr(sys, "frozen", False):
+            try:
+                small_icon = wintypes.HICON()
+                count = self._shell32.ExtractIconExW(
+                    sys.executable, 0, None, ctypes.byref(small_icon), 1
+                )
+                if count > 0 and small_icon.value:
+                    self._owns_hicon = True
+                    return small_icon.value
+            except Exception:
+                pass
+
+        # 3. 内存生成专属冰蓝光标图标
+        try:
+            dib = _create_fallback_hicon_bytes(32)
+            hicon = self._user32.CreateIconFromResourceEx(
+                dib, len(dib), True, 0x00030000, 32, 32, 0
+            )
+            if hicon:
+                self._owns_hicon = True
+                return hicon
+        except Exception:
+            pass
+
+        # 4. 兜底使用系统默认应用图标
+        self._owns_hicon = False
+        return self._user32.LoadIconW(None, ctypes.c_void_p(self.IDI_APPLICATION))
+
+    def _add_notify_icon(self) -> bool:
+        nid = self._nid_cls()
+        nid.cbSize = ctypes.sizeof(self._nid_cls)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+        nid.uCallbackMessage = self.WM_TRAYICON
+        nid.hIcon = self._hicon
+        nid.szTip = self._tooltip
+        return bool(self._shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)))
+
+    def _delete_notify_icon(self) -> None:
+        if not self._hwnd or self._shell32 is None:
+            return
+        try:
+            nid = self._nid_cls()
+            nid.cbSize = ctypes.sizeof(self._nid_cls)
+            nid.hWnd = self._hwnd
+            nid.uID = 1
+            self._shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
+        except Exception:
+            pass
+
+    def _show_context_menu(self) -> None:
+        hmenu = self._user32.CreatePopupMenu()
+        if not hmenu:
+            return
+        selected = 0
+        try:
+            self._user32.AppendMenuW(hmenu, self.MF_STRING, self.ID_SHOW, "显示主窗口")
+            self._user32.SetMenuDefaultItem(hmenu, self.ID_SHOW, 0)
+            self._user32.AppendMenuW(hmenu, self.MF_STRING, self.ID_COPY_IP, "复制局域网 IP")
+            self._user32.AppendMenuW(hmenu, self.MF_STRING, self.ID_RELEASE, "释放鼠标按键")
+            self._user32.AppendMenuW(hmenu, self.MF_SEPARATOR, 0, None)
+            self._user32.AppendMenuW(hmenu, self.MF_STRING, self.ID_EXIT, "退出程序")
+
+            pt = self._point_cls()
+            self._user32.GetCursorPos(ctypes.byref(pt))
+            self._user32.SetForegroundWindow(self._hwnd)
+            selected = int(
+                self._user32.TrackPopupMenu(
+                    hmenu,
+                    self.TPM_LEFTALIGN | self.TPM_BOTTOMALIGN | self.TPM_RIGHTBUTTON | self.TPM_RETURNCMD,
+                    pt.x,
+                    pt.y,
+                    0,
+                    self._hwnd,
+                    None,
+                )
+            )
+            self._user32.PostMessageW(self._hwnd, self.WM_NULL, 0, 0)
+        finally:
+            self._user32.DestroyMenu(hmenu)
+
+        if selected == self.ID_SHOW and self._on_show:
+            self._on_show()
+        elif selected == self.ID_COPY_IP and self._on_copy_ip:
+            self._on_copy_ip()
+        elif selected == self.ID_RELEASE and self._on_release_keys:
+            self._on_release_keys()
+        elif selected == self.ID_EXIT and self._on_exit:
+            self._on_exit()
+
+    def _run_loop(self) -> None:
+        hinst = None
+        try:
+            self._init_win32_apis()
+            hinst = self._kernel32.GetModuleHandleW(None)
+            self._taskbar_created_msg = self._user32.RegisterWindowMessageW("TaskbarCreated")
+
+            def _wndproc(hwnd, msg, wparam, lparam):
+                if msg == self.WM_TRAYICON:
+                    event = lparam & 0xFFFF
+                    if event in (self.WM_LBUTTONUP, self.WM_LBUTTONDBLCLK):
+                        if self._on_show:
+                            self._on_show()
+                        return 0
+                    if event in (self.WM_RBUTTONUP, self.WM_CONTEXTMENU):
+                        self._show_context_menu()
+                        return 0
+                elif self._taskbar_created_msg and msg == self._taskbar_created_msg:
+                    self._add_notify_icon()
+                    return 0
+                elif msg == self.WM_CLOSE:
+                    self._delete_notify_icon()
+                    self._user32.DestroyWindow(hwnd)
+                    return 0
+                elif msg == self.WM_DESTROY:
+                    self._delete_notify_icon()
+                    self._user32.PostQuitMessage(0)
+                    return 0
+                return self._user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = self._wndproc_type(_wndproc)
+            wc = self._wndclass_cls()
+            wc.cbSize = ctypes.sizeof(self._wndclass_cls)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = self._class_name
+            if not self._user32.RegisterClassExW(ctypes.byref(wc)):
+                self._ready_event.set()
+                return
+
+            self._hwnd = self._user32.CreateWindowExW(
+                0, self._class_name, "WifiTouchMouseTrayWindow", 0,
+                0, 0, 0, 0, None, None, hinst, None,
+            )
+            if not self._hwnd:
+                self._ready_event.set()
+                return
+
+            self._hicon = self._load_tray_icon()
+            if not self._add_notify_icon():
+                self._user32.DestroyWindow(self._hwnd)
+                self._hwnd = None
+                self._ready_event.set()
+                return
+
+            self._started = True
+            self._ready_event.set()
+
+            msg = self._msg_cls()
+            while self._user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                self._user32.TranslateMessage(ctypes.byref(msg))
+                self._user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self._ready_event.set()
+        finally:
+            self._delete_notify_icon()
+            if self._hicon and self._owns_hicon and self._user32 is not None:
+                try:
+                    self._user32.DestroyIcon(self._hicon)
+                except Exception:
+                    pass
+            self._hicon = None
+            self._hwnd = None
+            if hinst and self._user32 is not None:
+                try:
+                    self._user32.UnregisterClassW(self._class_name, hinst)
+                except Exception:
+                    pass
+
+
 class DarkStatusWindow:
     BG = "#0B1021"
     CARD_BG = "#182746"
@@ -892,13 +1460,18 @@ class DarkStatusWindow:
     BTN_SECONDARY = "#2C3B63"
     BTN_SECONDARY_HOVER = "#41527C"
 
-    def __init__(self, server: WifiMouseServer):
+    def __init__(self, server: WifiMouseServer, start_minimized: bool = False):
         import tkinter as tk
         from tkinter import messagebox
 
         self.tk = tk
         self.messagebox = messagebox
         self.server = server
+        self._closing = False
+        self._hidden_to_tray = False
+        self._tray_notified_once = False
+        self._last_tray_tip = ""
+        self._tray = None
 
         enable_windows_dpi_awareness()
 
@@ -907,6 +1480,16 @@ class DarkStatusWindow:
         self.root.title("无线触控板 · Windows 接收端")
         self.root.configure(bg=self.BG)
         self.root.resizable(False, False)
+
+        # 为主窗口设置专属任务栏/标题栏图标（优先 app_icon.ico，其次 exe 内置图标）
+        if platform.system() == "Windows":
+            ico_path = _find_app_icon_path()
+            icon_source = ico_path or (sys.executable if getattr(sys, "frozen", False) else "")
+            if icon_source:
+                try:
+                    self.root.iconbitmap(default=icon_source)
+                except Exception:
+                    pass
 
         self._lan_ips = get_all_lan_ips()
         self._primary_ip = self._lan_ips[0]
@@ -922,16 +1505,42 @@ class DarkStatusWindow:
         pos_y = max((screen_h - win_h) // 2, 0)
         self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
-        # 启动时短暂置顶并提至前台，避免被其他窗口遮挡
-        self.root.deiconify()
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after(600, lambda: self.root.attributes("-topmost", False))
+        # 初始化 Windows 系统托盘图标（关闭窗口时自动驻留托盘后台运行）
+        if platform.system() == "Windows":
+            initial_tip = f"无线触控板接收端 · {self._primary_ip}"
+            self._last_tray_tip = initial_tip
+            tray = WindowsTrayIcon(
+                tooltip=initial_tip,
+                on_show=lambda: self._schedule_ui(self._show_window),
+                on_copy_ip=lambda: self._schedule_ui(self._copy_ip),
+                on_release_keys=lambda: self._schedule_ui(self._on_release_keys),
+                on_exit=lambda: self._schedule_ui(self._quit_app),
+            )
+            if tray.start():
+                self._tray = tray
+
+        if start_minimized and self._tray is not None:
+            self._hidden_to_tray = True
+            self.root.withdraw()
+        else:
+            # 启动时短暂置顶并提至前台，避免被其他窗口遮挡
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(600, lambda: self.root.attributes("-topmost", False))
 
         # 设置窗口标题栏在 Windows 10/11 上使用深色模式
         self._apply_windows_dark_titlebar()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _schedule_ui(self, fn) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            pass
 
     def _apply_windows_dark_titlebar(self) -> None:
         if platform.system() != "Windows":
@@ -1229,6 +1838,23 @@ class DarkStatusWindow:
         )
         self.fw_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
+        exit_btn = tk.Button(
+            btn_row,
+            text="退出",
+            command=self._quit_app,
+            font=(font_family, 9),
+            fg=self.DANGER,
+            bg=self.BTN_SECONDARY,
+            activebackground=self.BTN_SECONDARY_HOVER,
+            activeforeground=self.DANGER,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=9,
+            cursor="hand2",
+        )
+        exit_btn.pack(side="right", padx=(8, 0))
+
         release_btn = tk.Button(
             btn_row,
             text="释放按键",
@@ -1248,7 +1874,7 @@ class DarkStatusWindow:
 
         self.tip_label = tk.Label(
             outer,
-            text="提示：若手机搜不到电脑，请先点击上方按钮放行防火墙端口。",
+            text="提示：点击右上角 × 会缩到系统托盘后台运行，右键托盘图标或点「退出」彻底关闭。",
             font=(font_family, 8),
             fg=self.TEXT_SECONDARY,
             bg=self.BG,
@@ -1298,6 +1924,7 @@ class DarkStatusWindow:
                 text=f"当前手机：{dev}（{ip}）",
                 fg=self.SUCCESS,
             )
+            tray_tip = f"无线触控板 · 已连接 {dev} ({ip})"
         else:
             self.status_dot.itemconfig(self.dot_id, fill=self.WARNING)
             self.status_text.configure(text="等待连接")
@@ -1305,6 +1932,11 @@ class DarkStatusWindow:
                 text="当前手机：未连接（请确保手机与电脑在同一 Wi-Fi）",
                 fg=self.TEXT_PRIMARY,
             )
+            tray_tip = f"无线触控板接收端 · {self._primary_ip} (等待连接)"
+
+        if self._tray is not None and tray_tip != self._last_tray_tip:
+            self._last_tray_tip = tray_tip
+            self._tray.update_tooltip(tray_tip)
 
         drag_text = "左键按住/拖拽中" if snap["left_down"] else "正常"
         drag_color = self.WARNING if snap["left_down"] else self.TEXT_SECONDARY
@@ -1332,15 +1964,64 @@ class DarkStatusWindow:
                 break
             self._append_log(line)
 
-        self.root.after(150, self._poll_status)
+        if not self._closing:
+            self.root.after(150, self._poll_status)
+
+    def _show_window(self) -> None:
+        if self._closing:
+            return
+        self._hidden_to_tray = False
+        self.root.deiconify()
+        try:
+            self.root.state("normal")
+        except Exception:
+            pass
+        self.root.lift()
+        self.root.focus_force()
+        self.root.attributes("-topmost", True)
+        self.root.after(250, lambda: self.root.attributes("-topmost", False) if not self._closing else None)
+        self._apply_windows_dark_titlebar()
+
+    def _hide_to_tray(self) -> None:
+        if self._closing:
+            return
+        self._hidden_to_tray = True
+        self.root.withdraw()
+        self._append_log("窗口已最小化到系统托盘，后台持续接收手机控制。")
+        if self._tray is not None and not self._tray_notified_once:
+            self._tray_notified_once = True
+            self._tray.show_balloon(
+                "无线触控板仍在后台运行",
+                "点击系统托盘图标可重新打开窗口，右键托盘图标可彻底退出。",
+            )
 
     def _on_close(self) -> None:
+        # Windows 托盘可用时，点击右上角关闭按钮改为隐藏到系统托盘
+        if self._tray is not None and self._tray.is_running:
+            self._hide_to_tray()
+            return
+        self._quit_app()
+
+    def _quit_app(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         self.server.stop()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def run(self) -> None:
         self.root.after(100, self._poll_status)
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            if not self._closing:
+                self._quit_app()
 
 
 # ============================================================================
@@ -1351,6 +2032,7 @@ class DarkStatusWindow:
 def main() -> int:
     parser = argparse.ArgumentParser(description="WifiTouchMouse Windows 局域网无线触控板接收端")
     parser.add_argument("--headless", action="store_true", help="无界面后台模式运行")
+    parser.add_argument("--minimized", action="store_true", help="启动时直接最小化到系统托盘")
     parser.add_argument("--dry-run", action="store_true", help="仅测试网络协议，不真实移动系统鼠标")
     parser.add_argument("--udp-move-port", type=int, default=UDP_MOVE_PORT)
     parser.add_argument("--tcp-click-port", type=int, default=TCP_CLICK_PORT)
@@ -1399,7 +2081,7 @@ def main() -> int:
         return 0
 
     try:
-        app = DarkStatusWindow(server)
+        app = DarkStatusWindow(server, start_minimized=args.minimized)
         app.run()
     except KeyboardInterrupt:
         server.stop()
