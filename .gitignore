@@ -14,3 +14,9 @@ ios/DerivedData/
 # Logs & temp
 *.log
 *.tmp
+
+# Windows packaging (PyInstaller)
+/build/
+/dist/
+*.spec
+/app_icon.ico

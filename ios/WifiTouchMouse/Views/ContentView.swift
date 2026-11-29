@@ -13,32 +13,30 @@ struct ContentView: View {
     @State private var showManualIPSheet: Bool = false
     @State private var manualIPInput: String = ""
 
-    // 深色护眼配色体系
-    private let bgColor = Color(red: 0.055, green: 0.067, blue: 0.090)
-    private let cardColor = Color(red: 0.094, green: 0.114, blue: 0.153)
-    private let trackpadColor = Color(red: 0.078, green: 0.098, blue: 0.133)
-    private let borderColor = Color.white.opacity(0.08)
-    private let accentBlue = Color(red: 0.231, green: 0.510, blue: 0.965)
-    private let dragAmber = Color(red: 0.961, green: 0.620, blue: 0.043)
+    private let bgColor = Color(red: 0.043, green: 0.063, blue: 0.129)
+    private let cardColor = Color(red: 0.094, green: 0.153, blue: 0.278)
+    private let trackpadColor = Color(red: 0.063, green: 0.102, blue: 0.196)
+    private let borderColor = Color(red: 0.68, green: 0.80, blue: 1).opacity(0.30)
+    private let accentBlue = Color(red: 0.65, green: 0.92, blue: 1)
+    private let accentViolet = Color(red: 0.80, green: 0.72, blue: 1)
+    private let dragAmber = Color(red: 1, green: 0.83, blue: 0.61)
 
     var body: some View {
-        GeometryReader { geo in
-            let totalHeight = geo.size.height
-            let shortcutHeight: CGFloat = 44
-            let trackpadHeight = max(totalHeight * 0.68, 280) - shortcutHeight - 10
-
-            VStack(spacing: 10) {
-                topStatusBar
-                trackpadArea(height: trackpadHeight)
-                shortcutButtons.frame(height: shortcutHeight)
-                bottomPhysicalButtons
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(bgColor.ignoresSafeArea())
+        VStack(spacing: 9) {
+            brandHeader
+            topStatusBar
+            trackpadArea
+                .frame(minHeight: 110, maxHeight: .infinity)
+                .layoutPriority(1)
+            shortcutButtons.frame(height: 44)
+            bottomPhysicalButtons.frame(height: 58)
+            scrollButtons.frame(height: 44)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { backdrop.ignoresSafeArea() }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showManualIPSheet) {
             manualConnectionSheet
@@ -62,6 +60,40 @@ struct ContentView: View {
                 break
             }
         }
+    }
+
+    private var backdrop: some View {
+        ZStack {
+            bgColor
+            RadialGradient(
+                colors: [Color(red: 0.14, green: 0.28, blue: 0.47), .clear],
+                center: .topLeading, startRadius: 12, endRadius: 460
+            )
+            RadialGradient(
+                colors: [Color(red: 0.21, green: 0.15, blue: 0.37), .clear],
+                center: .bottomTrailing, startRadius: 20, endRadius: 390
+            )
+        }
+    }
+
+    private var brandHeader: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "cursorarrow")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(bgColor)
+                .frame(width: 40, height: 40)
+                .background(
+                    LinearGradient(colors: [accentBlue, accentViolet], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 13)
+                )
+                .accessibilityHidden(true)
+
+            Text("无线触控板")
+                .font(.system(size: 24, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 3)
     }
 
     // MARK: - 顶部紧凑状态栏（状态灯、自动发现列表、手动 IP、灵敏度、滚轮反转）
@@ -204,29 +236,35 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(cardColor)
+        .background(
+            LinearGradient(colors: [cardColor.opacity(0.92), trackpadColor.opacity(0.84)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 18)
                 .stroke(borderColor, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 
     // MARK: - 中央大面积触控板（占屏幕约 70%）
 
-    private func trackpadArea(height: CGFloat) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(trackpadColor)
+    private var trackpadArea: some View {
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        let active = client.isLeftButtonHeld || client.isRightButtonHeld || client.isDragLocked
+        let highlight = client.isDragLocked ? dragAmber : client.isRightButtonHeld ? accentViolet : accentBlue
+
+        return ZStack {
+            shape
+                .fill(LinearGradient(
+                    colors: [cardColor, trackpadColor, Color(red: 0.14, green: 0.13, blue: 0.28)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(
-                            client.isDragLocked ? dragAmber.opacity(0.85) : borderColor,
-                            lineWidth: client.isDragLocked ? 2 : 1
-                        )
+                    shape.strokeBorder(active ? highlight : borderColor, lineWidth: active ? 1.5 : 1)
                 )
                 .shadow(
-                    color: client.isDragLocked ? dragAmber.opacity(0.18) : Color.black.opacity(0.35),
+                    color: active ? highlight.opacity(0.24) : Color.black.opacity(0.28),
                     radius: 10,
                     x: 0,
                     y: 4
@@ -250,34 +288,23 @@ struct ContentView: View {
                     client.sendRightClick()
                 }
             )
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .clipShape(shape)
 
-            // 顶部非拦截提示标签
-            VStack {
-                HStack {
-                    if client.isDragLocked {
-                        Label("拖拽锁定中 · 单指滑动即可拖拽/框选", systemImage: "lock.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(dragAmber)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(dragAmber.opacity(0.15))
-                            .clipShape(Capsule())
-                    } else {
-                        Text("单指滑/点 · 双指点右键/双指滚轮")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.28))
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-
-                Spacer()
+            VStack(spacing: 5) {
+                Image(systemName: client.isDragLocked ? "lock.fill" : "computermouse")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(highlight.opacity(active ? 1 : 0.76))
+                    .padding(.bottom, 4)
+                    .accessibilityHidden(true)
+                Text(client.isDragLocked ? "拖拽锁定中" : "触控区")
+                    .font(.system(size: 21, weight: .semibold))
+                Text(client.isDragLocked ? "单指滑动拖拽或框选" : "单指轻点左键 · 双指轻点右键\n双指滑动滚动")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
             }
             .allowsHitTesting(false)
         }
-        .frame(height: height)
         .frame(maxWidth: .infinity)
     }
 
@@ -295,14 +322,14 @@ struct ContentView: View {
     @ViewBuilder
     private var deleteButton: some View {
         if #available(iOS 17.0, *) {
-            shortcutButton("删除", icon: "delete.left", action: client.sendBackspace)
+            shortcutButton("删除", icon: "delete.left", tint: Color(red: 1, green: 0.63, blue: 0.66), action: client.sendBackspace)
                 .buttonRepeatBehavior(.enabled)
         } else {
-            shortcutButton("删除", icon: "delete.left", action: client.sendBackspace)
+            shortcutButton("删除", icon: "delete.left", tint: Color(red: 1, green: 0.63, blue: 0.66), action: client.sendBackspace)
         }
     }
 
-    private func shortcutButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func shortcutButton(_ title: String, icon: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
         Button {
             triggerMediumHaptic()
             action()
@@ -312,7 +339,31 @@ struct ContentView: View {
                 .foregroundColor(.white.opacity(0.88))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 14))
+        .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 24, tint: tint))
+    }
+
+    private var scrollButtons: some View {
+        HStack(spacing: 10) {
+            repeatableShortcutButton("向上滚动", icon: "arrow.up") { client.sendScroll(dy: 120) }
+            repeatableShortcutButton("向下滚动", icon: "arrow.down") { client.sendScroll(dy: -120) }
+        }
+        .disabled(!client.connectionState.isConnected)
+        .opacity(client.connectionState.isConnected ? 1 : 0.45)
+    }
+
+    @ViewBuilder
+    private func repeatableShortcutButton(
+        _ title: String,
+        icon: String,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        if #available(iOS 17.0, *) {
+            shortcutButton(title, icon: icon, tint: tint, action: action)
+                .buttonRepeatBehavior(.enabled)
+        } else {
+            shortcutButton(title, icon: icon, tint: tint, action: action)
+        }
     }
 
     // MARK: - 底部物理风格按键区（左键 · 拖拽锁定 · 右键）
@@ -352,13 +403,13 @@ struct ContentView: View {
                 .frame(width: 84)
                 .frame(maxHeight: .infinity)
             }
-            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 16, tint: client.isDragLocked ? dragAmber : nil))
+            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 29, tint: client.isDragLocked ? dragAmber : nil))
 
             PhysicalMouseButton(
                 title: "右键",
                 subtitle: nil,
                 isHighlighted: client.isRightButtonHeld,
-                highlightColor: accentBlue,
+                highlightColor: accentViolet,
                 onPressDown: {
                     triggerMediumHaptic()
                     client.sendRightDown()
@@ -369,8 +420,6 @@ struct ContentView: View {
             )
             .frame(maxWidth: .infinity)
         }
-        .frame(maxHeight: .infinity)
-        .frame(minHeight: 64)
     }
 
     // MARK: - 手动输入 IP 连接弹窗
@@ -402,7 +451,7 @@ struct ContentView: View {
                     } label: {
                         Text("连接电脑")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.white)
+                            .foregroundColor(bgColor)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
                             .background(accentBlue)
@@ -547,7 +596,7 @@ private struct PhysicalMouseButton: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(TouchpadGlassSurface(
-            cornerRadius: 16, tint: isHighlighted || isPressed ? highlightColor : nil, isPressed: isPressed
+            cornerRadius: 29, tint: isHighlighted || isPressed ? highlightColor : nil, isPressed: isPressed
         ))
         .gesture(
             DragGesture(minimumDistance: 0)

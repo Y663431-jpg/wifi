@@ -110,8 +110,8 @@ final class TrackpadCanvasView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
 
         // 柔和点阵纹理，提升实体触控板质感
-        let spacing: CGFloat = 24
-        let dotColor = UIColor.white.withAlphaComponent(0.035).cgColor
+        let spacing: CGFloat = 21
+        let dotColor = UIColor(red: 0.71, green: 0.80, blue: 1, alpha: 0.16).cgColor
         ctx.setFillColor(dotColor)
         var y: CGFloat = spacing
         while y < rect.height - 12 {
@@ -126,7 +126,7 @@ final class TrackpadCanvasView: UIView {
         // 实时绘制当前手指接触点的微光反馈
         let glowBase: UIColor = isDragLocked
             ? UIColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-            : UIColor(red: 0.23, green: 0.51, blue: 0.96, alpha: 1.0)
+            : UIColor(red: 0.65, green: 0.92, blue: 1, alpha: 1.0)
 
         for touch in activeTouches {
             let p = touch.location(in: self)
@@ -134,8 +134,8 @@ final class TrackpadCanvasView: UIView {
             ctx.setFillColor(glowBase.withAlphaComponent(0.14).cgColor)
             ctx.fillEllipse(in: outerRect)
 
-            let ringRect = CGRect(x: p.x - 18, y: p.y - 18, width: 36, height: 36)
-            ctx.setStrokeColor(glowBase.withAlphaComponent(0.45).cgColor)
+            let ringRect = CGRect(x: p.x - 24, y: p.y - 24, width: 48, height: 48)
+            ctx.setStrokeColor(glowBase.withAlphaComponent(0.85).cgColor)
             ctx.setLineWidth(1.5)
             ctx.strokeEllipse(in: ringRect)
         }

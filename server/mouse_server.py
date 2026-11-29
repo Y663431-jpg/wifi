@@ -29,7 +29,7 @@ UDP_DISCOVER_PORT = 50002
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # ============================================================================
 # Windows 原生 SendInput 鼠标模拟（user32.dll）
@@ -813,10 +813,13 @@ class WifiMouseServer:
             self.tcp_click_count += 1
             self.mouse.middle_click()
         elif cmd == "copy":
+            self.tcp_click_count += 1
             self.mouse.copy()
         elif cmd == "paste":
+            self.tcp_click_count += 1
             self.mouse.paste()
         elif cmd == "backspace":
+            self.tcp_click_count += 1
             self.mouse.backspace()
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
@@ -872,18 +875,22 @@ def enable_windows_dpi_awareness() -> None:
 
 
 class DarkStatusWindow:
-    BG = "#0F1218"
-    CARD_BG = "#171C26"
-    CARD_BORDER = "#252D3D"
-    TEXT_PRIMARY = "#EDF2F7"
-    TEXT_SECONDARY = "#8B98AD"
-    ACCENT = "#3B82F6"
-    ACCENT_HOVER = "#2563EB"
-    SUCCESS = "#22C55E"
-    WARNING = "#F59E0B"
-    DANGER = "#EF4444"
-    BTN_SECONDARY = "#232B3A"
-    BTN_SECONDARY_HOVER = "#2E384D"
+    BG = "#0B1021"
+    CARD_BG = "#182746"
+    CARD_BORDER = "#3D567F"
+    WELL_BG = "#101A32"
+    BADGE_BG = "#1E3154"
+    TEXT_PRIMARY = "#F7FAFF"
+    TEXT_SECONDARY = "#C0CCEA"
+    ACCENT = "#A6EAFF"
+    ACCENT_HOVER = "#C8F5FF"
+    ACCENT_INK = "#102044"
+    VIOLET = "#D7BBFF"
+    SUCCESS = "#8FFFE0"
+    WARNING = "#FFE0B3"
+    DANGER = "#FFB9BC"
+    BTN_SECONDARY = "#2C3B63"
+    BTN_SECONDARY_HOVER = "#41527C"
 
     def __init__(self, server: WifiMouseServer):
         import tkinter as tk
@@ -896,16 +903,24 @@ class DarkStatusWindow:
         enable_windows_dpi_awareness()
 
         self.root = tk.Tk()
+        self.root.withdraw()
         self.root.title("无线触控板 · Windows 接收端")
         self.root.configure(bg=self.BG)
-        win_w, win_h = 460, 560
+        self.root.resizable(False, False)
+
+        self._lan_ips = get_all_lan_ips()
+        self._primary_ip = self._lan_ips[0]
+        self._build_ui()
+        self.root.update_idletasks()
+
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
+        # 按实际字体尺寸计算窗口，避免高 DPI 下裁切文字和操作按钮。
+        win_w = min(max(500, self.root.winfo_reqwidth()), screen_w - 32)
+        win_h = min(max(590, self.root.winfo_reqheight()), screen_h - 80)
         pos_x = max((screen_w - win_w) // 2, 0)
         pos_y = max((screen_h - win_h) // 2, 0)
         self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
-        self.root.minsize(430, 520)
-        self.root.resizable(False, False)
 
         # 启动时短暂置顶并提至前台，避免被其他窗口遮挡
         self.root.deiconify()
@@ -916,10 +931,6 @@ class DarkStatusWindow:
         # 设置窗口标题栏在 Windows 10/11 上使用深色模式
         self._apply_windows_dark_titlebar()
 
-        self._lan_ips = get_all_lan_ips()
-        self._primary_ip = self._lan_ips[0]
-
-        self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _apply_windows_dark_titlebar(self) -> None:
@@ -947,20 +958,29 @@ class DarkStatusWindow:
         header = tk.Frame(outer, bg=self.BG)
         header.pack(fill="x", pady=(0, 14))
 
+        mark = tk.Canvas(header, width=42, height=42, bg=self.BG, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 11))
+        mark.create_polygon(
+            13, 1, 29, 1, 40, 8, 41, 29, 34, 40, 13, 41, 2, 34, 1, 13,
+            fill=self.ACCENT, outline="#DAF7FF", smooth=True
+        )
+        mark.create_polygon(13, 9, 30, 24, 23, 24, 26, 31, 22, 33, 18, 26, 13, 29,
+                            fill=self.ACCENT_INK, outline="")
+
         title_box = tk.Frame(header, bg=self.BG)
         title_box.pack(side="left")
 
         tk.Label(
             title_box,
-            text="无线触控板接收端",
-            font=(font_family, 15, "bold"),
+            text="无线触控板",
+            font=(font_family, 17, "bold"),
             fg=self.TEXT_PRIMARY,
             bg=self.BG,
         ).pack(anchor="w")
 
         tk.Label(
             title_box,
-            text=f"主机名：{self.server.hostname}",
+            text=f"Windows 接收端 · {self.server.hostname}",
             font=(font_family, 9),
             fg=self.TEXT_SECONDARY,
             bg=self.BG,
@@ -968,7 +988,7 @@ class DarkStatusWindow:
 
         self.status_badge = tk.Frame(
             header,
-            bg="#1E293B",
+            bg=self.BADGE_BG,
             highlightbackground=self.CARD_BORDER,
             highlightthickness=1,
             padx=10,
@@ -977,7 +997,7 @@ class DarkStatusWindow:
         self.status_badge.pack(side="right", anchor="n")
 
         self.status_dot = tk.Canvas(
-            self.status_badge, width=10, height=10, bg="#1E293B", highlightthickness=0
+            self.status_badge, width=10, height=10, bg=self.BADGE_BG, highlightthickness=0
         )
         self.status_dot.pack(side="left", padx=(0, 6))
         self.dot_id = self.status_dot.create_oval(1, 1, 9, 9, fill=self.WARNING, outline="")
@@ -987,7 +1007,7 @@ class DarkStatusWindow:
             text="等待连接",
             font=(font_family, 9, "bold"),
             fg=self.TEXT_PRIMARY,
-            bg="#1E293B",
+            bg=self.BADGE_BG,
         )
         self.status_text.pack(side="left")
 
@@ -1099,7 +1119,7 @@ class DarkStatusWindow:
 
         udp_box = tk.Frame(
             counter_row,
-            bg="#11151E",
+            bg=self.WELL_BG,
             highlightbackground=self.CARD_BORDER,
             highlightthickness=1,
             padx=10,
@@ -1108,23 +1128,23 @@ class DarkStatusWindow:
         udp_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
         tk.Label(
             udp_box,
-            text="UDP 移动/滚轮包 (50000)",
+            text=f"移动与滚动 · UDP {self.server.udp_move_port}",
             font=(font_family, 8),
             fg=self.TEXT_SECONDARY,
-            bg="#11151E",
+            bg=self.WELL_BG,
         ).pack(anchor="w")
         self.udp_count_label = tk.Label(
             udp_box,
             text="0",
             font=("Consolas", 14, "bold"),
             fg=self.ACCENT,
-            bg="#11151E",
+            bg=self.WELL_BG,
         )
         self.udp_count_label.pack(anchor="w", pady=(2, 0))
 
         tcp_box = tk.Frame(
             counter_row,
-            bg="#11151E",
+            bg=self.WELL_BG,
             highlightbackground=self.CARD_BORDER,
             highlightthickness=1,
             padx=10,
@@ -1133,17 +1153,17 @@ class DarkStatusWindow:
         tcp_box.pack(side="right", fill="x", expand=True, padx=(6, 0))
         tk.Label(
             tcp_box,
-            text="TCP 点击/按键包 (50001)",
+            text=f"点击与按键 · TCP {self.server.tcp_click_port}",
             font=(font_family, 8),
             fg=self.TEXT_SECONDARY,
-            bg="#11151E",
+            bg=self.WELL_BG,
         ).pack(anchor="w")
         self.tcp_count_label = tk.Label(
             tcp_box,
             text="0",
             font=("Consolas", 14, "bold"),
-            fg=self.SUCCESS,
-            bg="#11151E",
+            fg=self.VIOLET,
+            bg=self.WELL_BG,
         )
         self.tcp_count_label.pack(anchor="w", pady=(2, 0))
 
@@ -1165,8 +1185,6 @@ class DarkStatusWindow:
             padx=12,
             pady=10,
         )
-        log_card.pack(fill="both", expand=True, pady=(0, 12))
-
         tk.Label(
             log_card,
             text="运行日志",
@@ -1177,9 +1195,12 @@ class DarkStatusWindow:
 
         self.log_text = tk.Text(
             log_card,
-            height=5,
-            bg="#11151E",
-            fg="#CBD5E1",
+            width=42,
+            height=4,
+            bg=self.WELL_BG,
+            fg=self.TEXT_SECONDARY,
+            padx=8,
+            pady=6,
             font=("Consolas", 8),
             relief="flat",
             bd=0,
@@ -1190,17 +1211,16 @@ class DarkStatusWindow:
 
         # 底部操作按钮区
         btn_row = tk.Frame(outer, bg=self.BG)
-        btn_row.pack(fill="x")
 
         self.fw_btn = tk.Button(
             btn_row,
             text="一键添加防火墙放行规则",
             command=self._on_add_firewall,
             font=(font_family, 10, "bold"),
-            fg="#FFFFFF",
+            fg=self.ACCENT_INK,
             bg=self.ACCENT,
             activebackground=self.ACCENT_HOVER,
-            activeforeground="#FFFFFF",
+            activeforeground=self.ACCENT_INK,
             relief="flat",
             bd=0,
             padx=14,
@@ -1232,8 +1252,11 @@ class DarkStatusWindow:
             font=(font_family, 8),
             fg=self.TEXT_SECONDARY,
             bg=self.BG,
+            anchor="w",
         )
-        self.tip_label.pack(anchor="w", pady=(8, 0))
+        self.tip_label.pack(side="bottom", fill="x", pady=(8, 0))
+        btn_row.pack(side="bottom", fill="x")
+        log_card.pack(fill="both", expand=True, pady=(0, 12))
 
     def _copy_ip(self) -> None:
         self.root.clipboard_clear()
