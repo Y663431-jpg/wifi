@@ -1,5 +1,32 @@
 import Foundation
 
+enum TransportMode: String, CaseIterable, Identifiable {
+    case wifi
+    case bluetooth
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .wifi: return "Wi-Fi"
+        case .bluetooth: return "蓝牙"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .wifi: return "wifi"
+        case .bluetooth: return "dot.radiowaves.left.and.right"
+        }
+    }
+}
+
+struct DiscoveredBluetoothHost: Identifiable, Hashable {
+    let id: UUID
+    let name: String
+    let rssi: Int
+}
+
 struct DiscoveredHost: Identifiable, Hashable, Codable {
     var id: String { ip }
     let hostname: String

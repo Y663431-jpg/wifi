@@ -5,13 +5,39 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var client = MouseNetworkClient()
+    @StateObject private var bleClient = BluetoothMouseClient()
     @StateObject private var discovery = LanDiscoveryService()
 
+    @AppStorage("WifiTouchMouse.transportMode") private var transportModeRaw: String = TransportMode.wifi.rawValue
     @AppStorage("WifiTouchMouse.sensitivity") private var sensitivity: Double = 1.4
     @AppStorage("WifiTouchMouse.invertScroll") private var invertScroll: Bool = false
 
     @State private var showManualIPSheet: Bool = false
     @State private var manualIPInput: String = ""
+
+    private var transportMode: TransportMode {
+        TransportMode(rawValue: transportModeRaw) ?? .wifi
+    }
+
+    private var activeConnectionState: ConnectionState {
+        transportMode == .wifi ? client.connectionState : bleClient.connectionState
+    }
+
+    private var activeIsConnected: Bool {
+        activeConnectionState.isConnected
+    }
+
+    private var activeIsDragLocked: Bool {
+        transportMode == .wifi ? client.isDragLocked : bleClient.isDragLocked
+    }
+
+    private var activeIsLeftButtonHeld: Bool {
+        transportMode == .wifi ? client.isLeftButtonHeld : bleClient.isLeftButtonHeld
+    }
+
+    private var activeIsRightButtonHeld: Bool {
+        transportMode == .wifi ? client.isRightButtonHeld : bleClient.isRightButtonHeld
+    }
 
     private let bgColor = Color(red: 0.043, green: 0.063, blue: 0.129)
     private let cardColor = Color(red: 0.094, green: 0.153, blue: 0.278)
@@ -44,18 +70,17 @@ struct ContentView: View {
         .onAppear {
             manualIPInput = client.lastSavedIP
             UIApplication.shared.isIdleTimerDisabled = true
-            discovery.startScan()
-            client.reconnectIfNeeded()
+            activateCurrentTransport()
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .active:
                 UIApplication.shared.isIdleTimerDisabled = true
-                client.reconnectIfNeeded()
-                discovery.startScan()
+                activateCurrentTransport()
             case .inactive, .background:
                 UIApplication.shared.isIdleTimerDisabled = false
                 client.handleSceneBackgroundOrInactive()
+                bleClient.handleSceneBackgroundOrInactive()
             @unknown default:
                 break
             }
@@ -92,15 +117,50 @@ struct ContentView: View {
                 .font(.system(size: 24, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
+            transportModeSwitcher
         }
         .padding(.horizontal, 3)
     }
 
-    // MARK: - 顶部紧凑状态栏（状态灯、自动发现列表、手动 IP、灵敏度、滚轮反转）
+    private var transportModeSwitcher: some View {
+        HStack(spacing: 4) {
+            ForEach(TransportMode.allCases) { mode in
+                let selected = transportMode == mode
+                Button {
+                    guard transportMode != mode else { return }
+                    triggerMediumHaptic()
+                    switchTransportMode(to: mode)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: mode.systemImage)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(mode.title)
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(selected ? bgColor : .white.opacity(0.75))
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(
+                        Capsule()
+                            .fill(selected ? accentBlue : Color.clear)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            Capsule()
+                .fill(cardColor.opacity(0.85))
+                .overlay(Capsule().stroke(borderColor, lineWidth: 1))
+        )
+    }
+
+    // MARK: - 顶部紧凑状态栏（状态灯、自动发现列表、手动 IP / 蓝牙切换、灵敏度、滚轮反转）
 
     private var topStatusBar: some View {
         VStack(spacing: 8) {
-            // 第一行：连接状态指示 + 扫描按钮 + 手动 IP 入口
+            // 第一行：连接状态指示 + 扫描按钮 + 模式操作入口
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Circle()
@@ -108,7 +168,7 @@ struct ContentView: View {
                         .frame(width: 9, height: 9)
                         .shadow(color: statusIndicatorColor.opacity(0.6), radius: 4)
 
-                    Text(client.connectionState.statusLabel)
+                    Text(activeConnectionState.statusLabel)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white.opacity(0.92))
                         .lineLimit(1)
@@ -117,83 +177,164 @@ struct ContentView: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    triggerLightHaptic()
-                    discovery.startScan()
-                } label: {
-                    Image(systemName: discovery.isScanning ? "antenna.radiowaves.left.and.right" : "arrow.clockwise")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(discovery.isScanning ? accentBlue : .white.opacity(0.8))
-                        .frame(width: 30, height: 28)
-                }
-                .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8))
-                .accessibilityLabel("重新扫描局域网电脑")
-
-                Button {
-                    triggerLightHaptic()
-                    manualIPInput = client.connectedHostIP.isEmpty ? client.lastSavedIP : client.connectedHostIP
-                    showManualIPSheet = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "network")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("IP连接")
-                            .font(.system(size: 12, weight: .semibold))
+                if transportMode == .wifi {
+                    Button {
+                        triggerLightHaptic()
+                        discovery.startScan()
+                    } label: {
+                        Image(systemName: discovery.isScanning ? "antenna.radiowaves.left.and.right" : "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(discovery.isScanning ? accentBlue : .white.opacity(0.8))
+                            .frame(width: 30, height: 28)
                     }
-                    .foregroundColor(.white.opacity(0.92))
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                }
-                .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8, tint: accentBlue))
-            }
+                    .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8))
+                    .accessibilityLabel("重新扫描局域网电脑")
 
-            // 第二行：自动发现到的局域网电脑快捷胶囊列表
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    if discovery.hosts.isEmpty {
+                    Button {
+                        triggerLightHaptic()
+                        manualIPInput = client.connectedHostIP.isEmpty ? client.lastSavedIP : client.connectedHostIP
+                        showManualIPSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "network")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("IP连接")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                    }
+                    .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8, tint: accentBlue))
+                } else {
+                    Button {
+                        triggerLightHaptic()
+                        if bleClient.isScanning {
+                            bleClient.stopScan()
+                        } else {
+                            bleClient.startScan()
+                        }
+                    } label: {
+                        Image(systemName: bleClient.isScanning ? "dot.radiowaves.left.and.right" : "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(bleClient.isScanning ? accentBlue : .white.opacity(0.8))
+                            .frame(width: 30, height: 28)
+                    }
+                    .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8))
+                    .accessibilityLabel("扫描蓝牙电脑")
+
+                    if bleClient.connectionState.isConnected {
                         Button {
                             triggerLightHaptic()
-                            discovery.startScan()
+                            bleClient.disconnect(userInitiated: true)
                         } label: {
-                            HStack(spacing: 5) {
-                                if discovery.isScanning {
-                                    ProgressView()
-                                        .scaleEffect(0.65)
-                                        .tint(accentBlue)
-                                } else {
-                                    Image(systemName: "desktopcomputer")
-                                        .font(.system(size: 11))
-                                }
-                                Text(discovery.isScanning ? "正在搜索同一 Wi-Fi 下的电脑..." : "未发现电脑 · 点此重扫或点右上角手动输入 IP")
-                                    .font(.system(size: 11.5))
-                            }
-                            .foregroundColor(.white.opacity(0.65))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            Text("断开")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(red: 1, green: 0.72, blue: 0.74))
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
                         }
-                        .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13))
-                    } else {
-                        ForEach(discovery.hosts) { host in
-                            let isSelected = client.connectionState.isConnected && client.connectedHostIP == host.ip
+                        .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 8, tint: Color.red))
+                    }
+                }
+            }
+
+            // 第二行：自动发现到的电脑快捷胶囊列表（Wi-Fi 或 蓝牙）
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    if transportMode == .wifi {
+                        if discovery.hosts.isEmpty {
                             Button {
-                                triggerMediumHaptic()
-                                client.connect(to: host)
+                                triggerLightHaptic()
+                                discovery.startScan()
                             } label: {
                                 HStack(spacing: 5) {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "desktopcomputer")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(isSelected ? .green : accentBlue)
-                                    Text(host.hostname)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.92))
-                                    Text(host.ip)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(.white.opacity(0.55))
+                                    if discovery.isScanning {
+                                        ProgressView()
+                                            .scaleEffect(0.65)
+                                            .tint(accentBlue)
+                                    } else {
+                                        Image(systemName: "desktopcomputer")
+                                            .font(.system(size: 11))
+                                    }
+                                    Text(discovery.isScanning ? "正在搜索同一 Wi-Fi 下的电脑..." : "未发现电脑 · 点此重扫或点右上角手动输入 IP")
+                                        .font(.system(size: 11.5))
                                 }
+                                .foregroundColor(.white.opacity(0.65))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                             }
-                            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13, tint: isSelected ? .green : nil))
+                            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13))
+                        } else {
+                            ForEach(discovery.hosts) { host in
+                                let isSelected = client.connectionState.isConnected && client.connectedHostIP == host.ip
+                                Button {
+                                    triggerMediumHaptic()
+                                    client.connect(to: host)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "desktopcomputer")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(isSelected ? .green : accentBlue)
+                                        Text(host.hostname)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(.white.opacity(0.92))
+                                        Text(host.ip)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.55))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                }
+                                .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13, tint: isSelected ? .green : nil))
+                            }
+                        }
+                    } else {
+                        if bleClient.discoveredHosts.isEmpty {
+                            Button {
+                                triggerLightHaptic()
+                                bleClient.startScan()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if bleClient.isScanning {
+                                        ProgressView()
+                                            .scaleEffect(0.65)
+                                            .tint(accentBlue)
+                                    } else {
+                                        Image(systemName: "dot.radiowaves.left.and.right")
+                                            .font(.system(size: 11))
+                                    }
+                                    Text(bleClient.bluetoothStatusHint.isEmpty ? "点此扫描附近蓝牙电脑" : bleClient.bluetoothStatusHint)
+                                        .font(.system(size: 11.5))
+                                }
+                                .foregroundColor(.white.opacity(0.65))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                            }
+                            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13))
+                        } else {
+                            ForEach(bleClient.discoveredHosts) { host in
+                                let isSelected = bleClient.connectionState.isConnected && bleClient.connectedPeripheralID == host.id
+                                Button {
+                                    triggerMediumHaptic()
+                                    bleClient.connect(to: host)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(isSelected ? .green : accentBlue)
+                                        Text(host.name)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(.white.opacity(0.92))
+                                        Text("\(host.rssi)dB")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.55))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                }
+                                .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 13, tint: isSelected ? .green : nil))
+                            }
                         }
                     }
                 }
@@ -251,8 +392,8 @@ struct ContentView: View {
 
     private var trackpadArea: some View {
         let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
-        let active = client.isLeftButtonHeld || client.isRightButtonHeld || client.isDragLocked
-        let highlight = client.isDragLocked ? dragAmber : client.isRightButtonHeld ? accentViolet : accentBlue
+        let active = activeIsLeftButtonHeld || activeIsRightButtonHeld || activeIsDragLocked
+        let highlight = activeIsDragLocked ? dragAmber : activeIsRightButtonHeld ? accentViolet : accentBlue
 
         return ZStack {
             shape
@@ -274,31 +415,31 @@ struct ContentView: View {
             TrackpadRepresentable(
                 sensitivity: sensitivity,
                 invertScroll: invertScroll,
-                isDragLocked: client.isDragLocked,
+                isDragLocked: activeIsDragLocked,
                 onMove: { dx, dy in
-                    client.sendMove(dx: dx, dy: dy)
+                    sendMove(dx: dx, dy: dy)
                 },
                 onScroll: { dy in
-                    client.sendScroll(dy: dy)
+                    sendScroll(dy: dy)
                 },
                 onLeftClick: {
-                    client.sendLeftClick()
+                    sendLeftClick()
                 },
                 onRightClick: {
-                    client.sendRightClick()
+                    sendRightClick()
                 }
             )
             .clipShape(shape)
 
             VStack(spacing: 5) {
-                Image(systemName: client.isDragLocked ? "lock.fill" : "computermouse")
+                Image(systemName: activeIsDragLocked ? "lock.fill" : "computermouse")
                     .font(.system(size: 32, weight: .light))
                     .foregroundStyle(highlight.opacity(active ? 1 : 0.76))
                     .padding(.bottom, 4)
                     .accessibilityHidden(true)
-                Text(client.isDragLocked ? "拖拽锁定中" : "触控区")
+                Text(activeIsDragLocked ? "拖拽锁定中" : "触控区")
                     .font(.system(size: 21, weight: .semibold))
-                Text(client.isDragLocked ? "单指滑动拖拽或框选" : "单指轻点左键 · 双指轻点右键\n双指滑动滚动")
+                Text(activeIsDragLocked ? "单指滑动拖拽或框选" : "单指轻点左键 · 双指轻点右键\n双指滑动滚动")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
@@ -310,22 +451,22 @@ struct ContentView: View {
 
     private var shortcutButtons: some View {
         HStack(spacing: 10) {
-            shortcutButton("复制", icon: "doc.on.doc", action: client.sendCopy)
-            shortcutButton("粘贴", icon: "doc.on.clipboard", action: client.sendPaste)
+            shortcutButton("复制", icon: "doc.on.doc", action: sendCopy)
+            shortcutButton("粘贴", icon: "doc.on.clipboard", action: sendPaste)
             deleteButton
                 .accessibilityHint("删除光标左侧的字符或当前选中的内容")
         }
-        .disabled(!client.connectionState.isConnected)
-        .opacity(client.connectionState.isConnected ? 1 : 0.45)
+        .disabled(!activeIsConnected)
+        .opacity(activeIsConnected ? 1 : 0.45)
     }
 
     @ViewBuilder
     private var deleteButton: some View {
         if #available(iOS 17.0, *) {
-            shortcutButton("删除", icon: "delete.left", tint: Color(red: 1, green: 0.63, blue: 0.66), action: client.sendBackspace)
+            shortcutButton("删除", icon: "delete.left", tint: Color(red: 1, green: 0.63, blue: 0.66), action: sendBackspace)
                 .buttonRepeatBehavior(.enabled)
         } else {
-            shortcutButton("删除", icon: "delete.left", tint: Color(red: 1, green: 0.63, blue: 0.66), action: client.sendBackspace)
+            shortcutButton("删除", icon: "delete.left", tint: Color(red: 1, green: 0.63, blue: 0.66), action: sendBackspace)
         }
     }
 
@@ -344,11 +485,11 @@ struct ContentView: View {
 
     private var scrollButtons: some View {
         HStack(spacing: 10) {
-            repeatableShortcutButton("向上滚动", icon: "arrow.up") { client.sendScroll(dy: 120) }
-            repeatableShortcutButton("向下滚动", icon: "arrow.down") { client.sendScroll(dy: -120) }
+            repeatableShortcutButton("向上滚动", icon: "arrow.up") { sendScroll(dy: 120) }
+            repeatableShortcutButton("向下滚动", icon: "arrow.down") { sendScroll(dy: -120) }
         }
-        .disabled(!client.connectionState.isConnected)
-        .opacity(client.connectionState.isConnected ? 1 : 0.45)
+        .disabled(!activeIsConnected)
+        .opacity(activeIsConnected ? 1 : 0.45)
     }
 
     @ViewBuilder
@@ -373,49 +514,49 @@ struct ContentView: View {
             PhysicalMouseButton(
                 title: "左键",
                 subtitle: nil,
-                isHighlighted: client.isLeftButtonHeld || client.isDragLocked,
-                highlightColor: client.isDragLocked ? dragAmber : accentBlue,
+                isHighlighted: activeIsLeftButtonHeld || activeIsDragLocked,
+                highlightColor: activeIsDragLocked ? dragAmber : accentBlue,
                 onPressDown: {
                     triggerMediumHaptic()
-                    if client.isDragLocked {
-                        client.toggleDragLock()
+                    if activeIsDragLocked {
+                        toggleDragLock()
                     } else {
-                        client.sendLeftDown()
+                        sendLeftDown()
                     }
                 },
                 onPressUp: {
-                    client.sendLeftUp()
+                    sendLeftUp()
                 }
             )
             .frame(maxWidth: .infinity)
 
             Button {
                 triggerMediumHaptic()
-                client.toggleDragLock()
+                toggleDragLock()
             } label: {
                 VStack(spacing: 4) {
-                    Image(systemName: client.isDragLocked ? "lock.fill" : "lock.open")
+                    Image(systemName: activeIsDragLocked ? "lock.fill" : "lock.open")
                         .font(.system(size: 16, weight: .semibold))
-                    Text(client.isDragLocked ? "释放拖拽" : "拖拽锁定")
+                    Text(activeIsDragLocked ? "释放拖拽" : "拖拽锁定")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundColor(Color.white.opacity(0.92))
                 .frame(width: 84)
                 .frame(maxHeight: .infinity)
             }
-            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 29, tint: client.isDragLocked ? dragAmber : nil))
+            .buttonStyle(TouchpadGlassButtonStyle(cornerRadius: 29, tint: activeIsDragLocked ? dragAmber : nil))
 
             PhysicalMouseButton(
                 title: "右键",
                 subtitle: nil,
-                isHighlighted: client.isRightButtonHeld,
+                isHighlighted: activeIsRightButtonHeld,
                 highlightColor: accentViolet,
                 onPressDown: {
                     triggerMediumHaptic()
-                    client.sendRightDown()
+                    sendRightDown()
                 },
                 onPressUp: {
-                    client.sendRightUp()
+                    sendRightUp()
                 }
             )
             .frame(maxWidth: .infinity)
@@ -498,10 +639,83 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - 辅助方法
+    // MARK: - 辅助方法与双模指令路由
+
+    private func activateCurrentTransport() {
+        switch transportMode {
+        case .wifi:
+            discovery.startScan()
+            client.reconnectIfNeeded()
+        case .bluetooth:
+            discovery.stopScan()
+            bleClient.activateAndScan(autoReconnect: true)
+        }
+    }
+
+    private func switchTransportMode(to mode: TransportMode) {
+        if mode == .wifi {
+            bleClient.disconnect(userInitiated: false)
+            transportModeRaw = mode.rawValue
+            discovery.startScan()
+            client.reconnectIfNeeded()
+        } else {
+            discovery.stopScan()
+            client.disconnect(userInitiated: false)
+            transportModeRaw = mode.rawValue
+            bleClient.activateAndScan(autoReconnect: true)
+        }
+    }
+
+    private func sendMove(dx: Int, dy: Int) {
+        if transportMode == .wifi { client.sendMove(dx: dx, dy: dy) } else { bleClient.sendMove(dx: dx, dy: dy) }
+    }
+
+    private func sendScroll(dy: Int) {
+        if transportMode == .wifi { client.sendScroll(dy: dy) } else { bleClient.sendScroll(dy: dy) }
+    }
+
+    private func sendLeftClick() {
+        if transportMode == .wifi { client.sendLeftClick() } else { bleClient.sendLeftClick() }
+    }
+
+    private func sendLeftDown() {
+        if transportMode == .wifi { client.sendLeftDown() } else { bleClient.sendLeftDown() }
+    }
+
+    private func sendLeftUp() {
+        if transportMode == .wifi { client.sendLeftUp() } else { bleClient.sendLeftUp() }
+    }
+
+    private func sendRightClick() {
+        if transportMode == .wifi { client.sendRightClick() } else { bleClient.sendRightClick() }
+    }
+
+    private func sendRightDown() {
+        if transportMode == .wifi { client.sendRightDown() } else { bleClient.sendRightDown() }
+    }
+
+    private func sendRightUp() {
+        if transportMode == .wifi { client.sendRightUp() } else { bleClient.sendRightUp() }
+    }
+
+    private func sendCopy() {
+        if transportMode == .wifi { client.sendCopy() } else { bleClient.sendCopy() }
+    }
+
+    private func sendPaste() {
+        if transportMode == .wifi { client.sendPaste() } else { bleClient.sendPaste() }
+    }
+
+    private func sendBackspace() {
+        if transportMode == .wifi { client.sendBackspace() } else { bleClient.sendBackspace() }
+    }
+
+    private func toggleDragLock() {
+        if transportMode == .wifi { client.toggleDragLock() } else { bleClient.toggleDragLock() }
+    }
 
     private var statusIndicatorColor: Color {
-        switch client.connectionState {
+        switch activeConnectionState {
         case .connected:
             return Color(red: 0.133, green: 0.773, blue: 0.369)
         case .connecting:

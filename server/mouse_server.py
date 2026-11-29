@@ -11,6 +11,7 @@ WifiTouchMouse - Windows 局域网无线触控板接收端
 """
 
 import argparse
+import asyncio
 import ctypes
 import json
 import os
@@ -22,15 +23,21 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
-# 端口常量
+# 端口与 BLE UUID 常量
 UDP_MOVE_PORT = 50000
 TCP_CLICK_PORT = 50001
 UDP_DISCOVER_PORT = 50002
 
+BLE_SERVICE_UUID = "7F3A0001-9B4C-4E1A-A8F0-5C6D7E8F9A01"
+BLE_MOVE_CHAR_UUID = "7F3A0002-9B4C-4E1A-A8F0-5C6D7E8F9A01"
+BLE_CMD_CHAR_UUID = "7F3A0003-9B4C-4E1A-A8F0-5C6D7E8F9A01"
+BLE_INFO_CHAR_UUID = "7F3A0004-9B4C-4E1A-A8F0-5C6D7E8F9A01"
+
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # ============================================================================
 # Windows 原生 SendInput 鼠标模拟（user32.dll）
@@ -439,7 +446,300 @@ def add_windows_firewall_rules() -> tuple:
 
 
 # ============================================================================
-# 网络服务端核心（UDP 发现 + UDP 移动/滚轮 + TCP 点击）
+# Windows 原生 BLE GATT 蓝牙鼠标接收服务（基于 WinRT）
+# ============================================================================
+
+
+class BleMouseService:
+    """Windows 10/11 原生 BLE Peripheral (GATT Server)，供 iPhone 蓝牙直连控制。"""
+
+    def __init__(self, server: "WifiMouseServer"):
+        self.server = server
+        self._thread = None
+        self._loop = None
+        self._stop_async_event = None
+        self._provider = None
+        self._move_char = None
+        self._cmd_char = None
+        self._info_char = None
+        self._tokens = []
+
+        self.available = False
+        self.advertising = False
+        self.status_text = "未启动"
+
+    def start(self) -> None:
+        if platform.system() != "Windows":
+            self.status_text = "仅支持 Windows"
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self.status_text = "正在启动蓝牙..."
+        self._thread = threading.Thread(target=self._thread_entry, name="BLE-GATT", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        loop = self._loop
+        ev = self._stop_async_event
+        if loop is not None and ev is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self.advertising = False
+
+    def _thread_entry(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._serve_async())
+        except Exception as exc:
+            self.status_text = f"蓝牙异常：{exc}"
+            self.server._log(f"蓝牙 BLE 服务异常：{exc}")
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            loop.close()
+            self._loop = None
+
+    @staticmethod
+    def _read_ibuffer(ibuffer) -> bytes:
+        from winrt.windows.storage.streams import DataReader
+
+        reader = DataReader.from_buffer(ibuffer)
+        length = reader.unconsumed_buffer_length
+        if length <= 0:
+            return b""
+        buf = bytearray(length)
+        reader.read_bytes(buf)
+        return bytes(buf)
+
+    async def _serve_async(self) -> None:
+        try:
+            from winrt.windows.devices.bluetooth import BluetoothAdapter, BluetoothError
+            from winrt.windows.devices.bluetooth.genericattributeprofile import (
+                GattCharacteristicProperties,
+                GattLocalCharacteristicParameters,
+                GattProtectionLevel,
+                GattServiceProvider,
+                GattServiceProviderAdvertisingParameters,
+                GattWriteOption,
+            )
+            from winrt.windows.storage.streams import DataWriter
+        except ImportError:
+            self.available = False
+            self.status_text = "未安装 WinRT 蓝牙模块（仅 Wi-Fi）"
+            return
+
+        adapter = await BluetoothAdapter.get_default_async()
+        if adapter is None or not adapter.is_low_energy_supported:
+            self.available = False
+            self.status_text = "未检测到 BLE 蓝牙适配器"
+            self.server._log("未检测到支持低功耗蓝牙 (BLE) 的适配器，仅启用 Wi-Fi 模式")
+            return
+        if not adapter.is_peripheral_role_supported:
+            self.available = False
+            self.status_text = "蓝牙网卡不支持外设广播"
+            self.server._log("当前蓝牙网卡不支持 BLE Peripheral 广播角色，仅启用 Wi-Fi 模式")
+            return
+
+        self.available = True
+        self._stop_async_event = asyncio.Event()
+
+        res = await GattServiceProvider.create_async(uuid.UUID(BLE_SERVICE_UUID))
+        if res.error != BluetoothError.SUCCESS or res.service_provider is None:
+            self.status_text = f"蓝牙服务创建失败 (错误 {int(res.error)})"
+            self.server._log(f"蓝牙 BLE 服务创建失败：error={res.error}（请确认系统蓝牙已开启）")
+            return
+
+        provider = res.service_provider
+        self._provider = provider
+        loop = asyncio.get_running_loop()
+
+        # 1. 高频移动/滚轮通道（WriteWithoutResponse）
+        move_params = GattLocalCharacteristicParameters()
+        move_params.characteristic_properties = GattCharacteristicProperties.WRITE_WITHOUT_RESPONSE
+        move_params.write_protection_level = GattProtectionLevel.PLAIN
+        move_res = await provider.service.create_characteristic_async(
+            uuid.UUID(BLE_MOVE_CHAR_UUID), move_params
+        )
+        if move_res.error != BluetoothError.SUCCESS or move_res.characteristic is None:
+            self.status_text = "创建蓝牙移动通道失败"
+            return
+        self._move_char = move_res.characteristic
+
+        # 2. 可靠点击/快捷键通道（Write | WriteWithoutResponse）
+        cmd_params = GattLocalCharacteristicParameters()
+        cmd_params.characteristic_properties = (
+            GattCharacteristicProperties.WRITE
+            | GattCharacteristicProperties.WRITE_WITHOUT_RESPONSE
+        )
+        cmd_params.write_protection_level = GattProtectionLevel.PLAIN
+        cmd_res = await provider.service.create_characteristic_async(
+            uuid.UUID(BLE_CMD_CHAR_UUID), cmd_params
+        )
+        if cmd_res.error != BluetoothError.SUCCESS or cmd_res.characteristic is None:
+            self.status_text = "创建蓝牙指令通道失败"
+            return
+        self._cmd_char = cmd_res.characteristic
+
+        # 3. 主机信息与连接订阅通道（Read | Notify）
+        info_params = GattLocalCharacteristicParameters()
+        info_params.characteristic_properties = (
+            GattCharacteristicProperties.READ | GattCharacteristicProperties.NOTIFY
+        )
+        info_params.read_protection_level = GattProtectionLevel.PLAIN
+        info_res = await provider.service.create_characteristic_async(
+            uuid.UUID(BLE_INFO_CHAR_UUID), info_params
+        )
+        if info_res.error != BluetoothError.SUCCESS or info_res.characteristic is None:
+            self.status_text = "创建蓝牙信息通道失败"
+            return
+        self._info_char = info_res.characteristic
+
+        async def _handle_move_write(args, deferral):
+            try:
+                req = await args.get_request_async()
+                if req is None:
+                    return
+                raw = self._read_ibuffer(req.value)
+                if raw:
+                    self.server.handle_ble_move_bytes(raw)
+                if req.option == GattWriteOption.WRITE_WITH_RESPONSE:
+                    req.respond()
+            except Exception:
+                pass
+            finally:
+                try:
+                    deferral.complete()
+                except Exception:
+                    pass
+
+        async def _handle_cmd_write(args, deferral):
+            try:
+                req = await args.get_request_async()
+                if req is None:
+                    return
+                raw = self._read_ibuffer(req.value)
+                if raw:
+                    text = raw.decode("utf-8", errors="ignore").strip()
+                    if text:
+                        self.server.handle_ble_command(text)
+                if req.option == GattWriteOption.WRITE_WITH_RESPONSE:
+                    req.respond()
+            except Exception:
+                pass
+            finally:
+                try:
+                    deferral.complete()
+                except Exception:
+                    pass
+
+        async def _handle_info_read(args, deferral):
+            try:
+                req = await args.get_request_async()
+                if req is None:
+                    return
+                info_json = json.dumps(
+                    {
+                        "service": SERVICE_NAME,
+                        "hostname": self.server.hostname,
+                        "version": APP_VERSION,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                writer = DataWriter()
+                writer.write_bytes(info_json)
+                req.respond_with_value(writer.detach_buffer())
+            except Exception:
+                pass
+            finally:
+                try:
+                    deferral.complete()
+                except Exception:
+                    pass
+
+        def _on_move_write_cb(_sender, args):
+            deferral = args.get_deferral()
+            try:
+                loop.call_soon_threadsafe(asyncio.create_task, _handle_move_write(args, deferral))
+            except Exception:
+                try:
+                    deferral.complete()
+                except Exception:
+                    pass
+
+        def _on_cmd_write_cb(_sender, args):
+            deferral = args.get_deferral()
+            try:
+                loop.call_soon_threadsafe(asyncio.create_task, _handle_cmd_write(args, deferral))
+            except Exception:
+                try:
+                    deferral.complete()
+                except Exception:
+                    pass
+
+        def _on_info_read_cb(_sender, args):
+            deferral = args.get_deferral()
+            try:
+                loop.call_soon_threadsafe(asyncio.create_task, _handle_info_read(args, deferral))
+            except Exception:
+                try:
+                    deferral.complete()
+                except Exception:
+                    pass
+
+        def _on_subscribed_changed(sender, _args):
+            try:
+                count = len(sender.subscribed_clients)
+                if count > 0:
+                    self.server.on_ble_connected()
+                else:
+                    self.server.on_ble_disconnected()
+            except Exception:
+                pass
+
+        self._move_char.add_write_requested(_on_move_write_cb)
+        self._cmd_char.add_write_requested(_on_cmd_write_cb)
+        self._info_char.add_read_requested(_on_info_read_cb)
+        self._info_char.add_subscribed_clients_changed(_on_subscribed_changed)
+
+        adv_params = GattServiceProviderAdvertisingParameters()
+        adv_params.is_connectable = True
+        adv_params.is_discoverable = True
+        provider.start_advertising(adv_params)
+
+        self.advertising = True
+        self.status_text = "广播中（手机可直接蓝牙连接）"
+        self.server._log("蓝牙 BLE 服务已启动并开始广播（支持免 Wi-Fi 蓝牙直连）")
+
+        try:
+            await self._stop_async_event.wait()
+        finally:
+            self.advertising = False
+            try:
+                provider.stop_advertising()
+            except Exception:
+                pass
+            self._provider = None
+            self._move_char = None
+            self._cmd_char = None
+            self._info_char = None
+            self.status_text = "已停止"
+
+
+# ============================================================================
+# 网络服务端核心（UDP 发现 + UDP 移动/滚轮 + TCP 点击 + BLE 蓝牙直连）
 # ============================================================================
 
 
@@ -450,12 +750,15 @@ class WifiMouseServer:
         tcp_click_port: int = TCP_CLICK_PORT,
         udp_discover_port: int = UDP_DISCOVER_PORT,
         dry_run: bool = False,
+        enable_ble: bool = True,
     ):
         self.udp_move_port = udp_move_port
         self.tcp_click_port = tcp_click_port
         self.udp_discover_port = udp_discover_port
+        self.enable_ble = enable_ble
         self.mouse = WindowsMouseController(dry_run=dry_run)
         self.hostname = socket.gethostname()
+        self.ble = BleMouseService(self) if enable_ble else None
 
         self._stop_event = threading.Event()
         self._threads = []
@@ -465,6 +768,8 @@ class WifiMouseServer:
         # 连接状态与统计（供 GUI 读取）
         self.connected_client_ip = None
         self.connected_device_name = None
+        self.ble_connected = False
+        self.ble_device_name = None
         self.last_activity_ts = 0.0
         self.packet_count = 0
         self.udp_move_count = 0
@@ -557,9 +862,13 @@ class WifiMouseServer:
         self._log(
             f"服务已启动：UDP {self.udp_move_port} / TCP {self.tcp_click_port} / 发现 UDP {self.udp_discover_port}"
         )
+        if self.ble is not None:
+            self.ble.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self.ble is not None:
+            self.ble.stop()
         self.mouse.release_all_buttons()
 
         with self._lock:
@@ -775,7 +1084,87 @@ class WifiMouseServer:
                     self._log("连接断开，已自动释放按住的鼠标按键（防卡键）")
                 self._log(f"手机已断开：{client_ip}")
 
+    def on_ble_connected(self, device_name: str = "") -> None:
+        log_new = False
+        with self._lock:
+            if not self.ble_connected:
+                self.ble_connected = True
+                log_new = True
+            if device_name:
+                self.ble_device_name = device_name[:32]
+            elif not self.ble_device_name:
+                self.ble_device_name = "iPhone"
+        if log_new:
+            self._log(f"手机已通过蓝牙连接：{self.ble_device_name}")
+
+    def on_ble_disconnected(self) -> None:
+        was_connected = False
+        dev = None
+        with self._lock:
+            if self.ble_connected:
+                was_connected = True
+                dev = self.ble_device_name or "iPhone"
+                self.ble_connected = False
+                self.ble_device_name = None
+        if was_connected:
+            if self.mouse.release_all_buttons():
+                self._log("蓝牙连接断开，已自动释放按住的鼠标按键（防卡键）")
+            self._log(f"手机蓝牙已断开：{dev}")
+
+    def handle_ble_move_bytes(self, raw: bytes) -> None:
+        """解析 BLE 移动/滚轮数据包（优先 5 字节紧凑二进制，兼容 JSON）。"""
+        if not raw:
+            return
+        with self._lock:
+            if not self.ble_connected:
+                self.ble_connected = True
+                if not self.ble_device_name:
+                    self.ble_device_name = "iPhone"
+        try:
+            handled = False
+            if len(raw) >= 5 and raw[0] in (1, 2):
+                opcode = raw[0]
+                v1, v2 = struct.unpack_from("<hh", raw, 1)
+                if opcode == 1:
+                    self.mouse.move(v1, v2)
+                    handled = True
+                elif opcode == 2:
+                    if v1 != 0:
+                        self.mouse.scroll(v1)
+                    if v2 != 0:
+                        self.mouse.hscroll(v2)
+                    handled = True
+            elif raw[0] == ord("{"):
+                msg = json.loads(raw.decode("utf-8", errors="ignore"))
+                msg_type = msg.get("t") or msg.get("type")
+                if msg_type in ("m", "move"):
+                    dx = int(round(float(msg.get("x", msg.get("dx", 0)))))
+                    dy = int(round(float(msg.get("y", msg.get("dy", 0)))))
+                    self.mouse.move(dx, dy)
+                    handled = True
+                elif msg_type in ("s", "scroll"):
+                    dy = int(round(float(msg.get("dy", msg.get("y", 0)))))
+                    self.mouse.scroll(dy)
+                    handled = True
+                elif msg_type in ("h", "hscroll"):
+                    dx = int(round(float(msg.get("dx", msg.get("x", 0)))))
+                    self.mouse.hscroll(dx)
+                    handled = True
+            if handled:
+                self.udp_move_count += 1
+                self.packet_count += 1
+                self.last_activity_ts = time.time()
+        except Exception:
+            pass
+
+    def handle_ble_command(self, line: str) -> None:
+        """处理 BLE 可靠控制通道发来的点击、快捷键、握手与断开指令。"""
+        self._dispatch_control_command(line, conn=None, is_ble=True)
+
     def _process_tcp_command(self, conn: socket.socket, line: str) -> None:
+        self._dispatch_control_command(line, conn=conn, is_ble=False)
+
+    def _dispatch_control_command(self, line: str, conn=None, is_ble: bool = False) -> None:
         try:
             if line[0] == "{":
                 msg = json.loads(line)
@@ -785,6 +1174,13 @@ class WifiMouseServer:
                 cmd = line
         except Exception:
             return
+
+        if is_ble and cmd != "bye":
+            with self._lock:
+                if not self.ble_connected:
+                    self.ble_connected = True
+                    if not self.ble_device_name:
+                        self.ble_device_name = "iPhone"
 
         self.packet_count += 1
         self.last_activity_ts = time.time()
@@ -826,20 +1222,36 @@ class WifiMouseServer:
             self.mouse.release_all_buttons()
         elif cmd == "hello":
             device = str(msg.get("device", "")).strip()
-            if device:
+            if is_ble:
+                self.on_ble_connected(device or "iPhone")
+                if device:
+                    self._log(f"蓝牙设备握手完成：{device}")
+            elif device:
                 with self._lock:
                     self.connected_device_name = device[:32]
                 self._log(f"设备握手完成：{device}")
+        elif cmd == "bye":
+            if is_ble:
+                self.on_ble_disconnected()
         elif cmd == "ping":
-            try:
-                conn.sendall(b'{"cmd":"pong"}\n')
-            except OSError:
-                pass
+            if conn is not None:
+                try:
+                    conn.sendall(b'{"cmd":"pong"}\n')
+                except OSError:
+                    pass
 
     def get_snapshot(self) -> dict:
         with self._lock:
+            wifi_connected = self.connected_client_ip is not None
+            ble_connected = self.ble_connected
             return {
-                "connected": self.connected_client_ip is not None,
+                "connected": wifi_connected or ble_connected,
+                "wifi_connected": wifi_connected,
+                "ble_connected": ble_connected,
+                "ble_available": bool(self.ble and self.ble.available),
+                "ble_advertising": bool(self.ble and self.ble.advertising),
+                "ble_status_text": self.ble.status_text if self.ble else "已禁用",
+                "ble_device_name": self.ble_device_name,
                 "client_ip": self.connected_client_ip,
                 "device_name": self.connected_device_name,
                 "left_down": self.mouse.left_down_state,
@@ -1693,6 +2105,15 @@ class DarkStatusWindow:
             bg=self.CARD_BG,
         ).pack(anchor="w")
 
+        self.ble_label = tk.Label(
+            net_card,
+            text="蓝牙 BLE：正在初始化...",
+            font=(font_family, 9),
+            fg=self.ACCENT,
+            bg=self.CARD_BG,
+        )
+        self.ble_label.pack(anchor="w", pady=(5, 0))
+
         # 卡片 2：当前连接与输入状态
         conn_card = tk.Frame(
             outer,
@@ -1737,7 +2158,7 @@ class DarkStatusWindow:
         udp_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
         tk.Label(
             udp_box,
-            text=f"移动与滚动 · UDP {self.server.udp_move_port}",
+            text=f"移动与滚动 · UDP {self.server.udp_move_port} / 蓝牙",
             font=(font_family, 8),
             fg=self.TEXT_SECONDARY,
             bg=self.WELL_BG,
@@ -1762,7 +2183,7 @@ class DarkStatusWindow:
         tcp_box.pack(side="right", fill="x", expand=True, padx=(6, 0))
         tk.Label(
             tcp_box,
-            text=f"点击与按键 · TCP {self.server.tcp_click_port}",
+            text=f"点击与按键 · TCP {self.server.tcp_click_port} / 蓝牙",
             font=(font_family, 8),
             fg=self.TEXT_SECONDARY,
             bg=self.WELL_BG,
@@ -1915,24 +2336,54 @@ class DarkStatusWindow:
     def _poll_status(self) -> None:
         snap = self.server.get_snapshot()
 
-        if snap["connected"]:
+        if snap["ble_connected"]:
+            ble_dev = snap["ble_device_name"] or "iPhone"
+            self.ble_label.configure(text=f"蓝牙 BLE：已连接 {ble_dev}", fg=self.SUCCESS)
+        elif snap["ble_advertising"]:
+            self.ble_label.configure(text="蓝牙 BLE：广播中（手机可蓝牙直连）", fg=self.ACCENT)
+        else:
+            self.ble_label.configure(
+                text=f"蓝牙 BLE：{snap['ble_status_text']}",
+                fg=self.TEXT_SECONDARY,
+            )
+
+        if snap["wifi_connected"] and snap["ble_connected"]:
+            dev = snap["device_name"] or snap["ble_device_name"] or "手机"
+            ip = snap["client_ip"]
+            self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS)
+            self.status_text.configure(text="Wi-Fi + 蓝牙")
+            self.client_label.configure(
+                text=f"当前手机：{dev}（Wi-Fi {ip} + 蓝牙 BLE）",
+                fg=self.SUCCESS,
+            )
+            tray_tip = f"无线触控板 · 已连接 {dev} (Wi-Fi + 蓝牙)"
+        elif snap["wifi_connected"]:
             dev = snap["device_name"] or "手机"
             ip = snap["client_ip"]
             self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS)
-            self.status_text.configure(text="已连接")
+            self.status_text.configure(text="Wi-Fi 已连接")
             self.client_label.configure(
-                text=f"当前手机：{dev}（{ip}）",
+                text=f"当前手机：{dev}（Wi-Fi · {ip}）",
                 fg=self.SUCCESS,
             )
-            tray_tip = f"无线触控板 · 已连接 {dev} ({ip})"
+            tray_tip = f"无线触控板 · Wi-Fi 已连接 {dev} ({ip})"
+        elif snap["ble_connected"]:
+            dev = snap["ble_device_name"] or "iPhone"
+            self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS)
+            self.status_text.configure(text="蓝牙已连接")
+            self.client_label.configure(
+                text=f"当前手机：{dev}（蓝牙 BLE 直连）",
+                fg=self.SUCCESS,
+            )
+            tray_tip = f"无线触控板 · 蓝牙已连接 {dev}"
         else:
             self.status_dot.itemconfig(self.dot_id, fill=self.WARNING)
             self.status_text.configure(text="等待连接")
             self.client_label.configure(
-                text="当前手机：未连接（请确保手机与电脑在同一 Wi-Fi）",
+                text="当前手机：未连接（支持同一 Wi-Fi 或蓝牙直连）",
                 fg=self.TEXT_PRIMARY,
             )
-            tray_tip = f"无线触控板接收端 · {self._primary_ip} (等待连接)"
+            tray_tip = f"无线触控板接收端 · {self._primary_ip} / 蓝牙待命"
 
         if self._tray is not None and tray_tip != self._last_tray_tip:
             self._last_tray_tip = tray_tip
@@ -2033,6 +2484,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="WifiTouchMouse Windows 局域网无线触控板接收端")
     parser.add_argument("--headless", action="store_true", help="无界面后台模式运行")
     parser.add_argument("--minimized", action="store_true", help="启动时直接最小化到系统托盘")
+    parser.add_argument("--no-ble", action="store_true", help="禁用蓝牙 BLE 服务，仅使用 Wi-Fi")
     parser.add_argument("--dry-run", action="store_true", help="仅测试网络协议，不真实移动系统鼠标")
     parser.add_argument("--udp-move-port", type=int, default=UDP_MOVE_PORT)
     parser.add_argument("--tcp-click-port", type=int, default=TCP_CLICK_PORT)
@@ -2044,6 +2496,7 @@ def main() -> int:
         tcp_click_port=args.tcp_click_port,
         udp_discover_port=args.udp_discover_port,
         dry_run=args.dry_run,
+        enable_ble=not args.no_ble,
     )
 
     try:
