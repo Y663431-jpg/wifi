@@ -2,8 +2,8 @@ name: WifiTouchMouse
 options:
   bundleIdPrefix: com.wifitouchmouse
   deploymentTarget:
-    iOS: "16.0"
-  xcodeVersion: "15.0"
+    iOS: "26.0"
+  xcodeVersion: "26.0"
   createIntermediateGroups: true
 
 settings:
@@ -20,7 +20,7 @@ targets:
   WifiTouchMouse:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "26.0"
     sources:
       - path: WifiTouchMouse
         excludes:
@@ -29,8 +29,8 @@ targets:
       base:
         PRODUCT_NAME: WifiTouchMouse
         PRODUCT_BUNDLE_IDENTIFIER: com.wifitouchmouse.app
-        MARKETING_VERSION: "1.3.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "6"
         INFOPLIST_FILE: WifiTouchMouse/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"

@@ -10,6 +10,7 @@ struct TrackpadRepresentable: UIViewRepresentable {
     var onScroll: (Int) -> Void
     var onLeftClick: () -> Void
     var onRightClick: () -> Void
+    var onTouchGlowChanged: ((CGPoint?) -> Void)? = nil
 
     func makeUIView(context: Context) -> TrackpadCanvasView {
         let view = TrackpadCanvasView()
@@ -29,6 +30,7 @@ struct TrackpadRepresentable: UIViewRepresentable {
         view.onScroll = onScroll
         view.onLeftClick = onLeftClick
         view.onRightClick = onRightClick
+        view.onTouchGlowChanged = onTouchGlowChanged
     }
 }
 
@@ -52,6 +54,8 @@ final class TrackpadCanvasView: UIView {
     var onScroll: ((Int) -> Void)?
     var onLeftClick: (() -> Void)?
     var onRightClick: (() -> Void)?
+    var onTouchGlowChanged: ((CGPoint?) -> Void)?
+    private var lastGlowNotifyTimestamp: TimeInterval = 0
 
     private enum GesturePhase {
         case idle
@@ -125,8 +129,8 @@ final class TrackpadCanvasView: UIView {
 
         // 实时绘制当前手指接触点的微光反馈
         let glowBase: UIColor = isDragLocked
-            ? UIColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-            : UIColor(red: 0.65, green: 0.92, blue: 1, alpha: 1.0)
+            ? UIColor(red: 0.45, green: 0.56, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.45, green: 0.88, blue: 1.0, alpha: 1.0)
 
         for touch in activeTouches {
             let p = touch.location(in: self)
@@ -181,6 +185,7 @@ final class TrackpadCanvasView: UIView {
             phase = .cooldown
         }
 
+        notifyTouchGlow(now: now, force: true)
         setNeedsDisplay()
     }
 
@@ -229,6 +234,7 @@ final class TrackpadCanvasView: UIView {
             break
         }
 
+        notifyTouchGlow(now: now, force: false)
         setNeedsDisplay()
     }
 
@@ -259,6 +265,7 @@ final class TrackpadCanvasView: UIView {
             }
         }
 
+        notifyTouchGlow(now: now, force: true)
         setNeedsDisplay()
     }
 
@@ -271,7 +278,28 @@ final class TrackpadCanvasView: UIView {
         } else {
             phase = .cooldown
         }
+        notifyTouchGlow(now: ProcessInfo.processInfo.systemUptime, force: true)
         setNeedsDisplay()
+    }
+
+    private func notifyTouchGlow(now: TimeInterval, force: Bool) {
+        guard let callback = onTouchGlowChanged else { return }
+        if activeTouches.isEmpty {
+            lastGlowNotifyTimestamp = 0
+            callback(nil)
+            return
+        }
+        // 限制环境光晕同步频率约 30Hz，避免影响高频 120Hz 手势上报
+        if !force && (now - lastGlowNotifyTimestamp) < 0.033 {
+            return
+        }
+        lastGlowNotifyTimestamp = now
+        let width = max(bounds.width, 1)
+        let height = max(bounds.height, 1)
+        let center = centroid(of: activeTouches)
+        let nx = min(max(center.x / width, 0), 1)
+        let ny = min(max(center.y / height, 0), 1)
+        callback(CGPoint(x: nx, y: ny))
     }
 
     // MARK: - 平滑加速曲线与滚轮映射

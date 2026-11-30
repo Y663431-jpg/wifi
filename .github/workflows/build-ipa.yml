@@ -16,10 +16,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Xcode environment
+      - name: Select and verify Xcode 26+ (iOS 26+ Liquid Glass SDK)
         run: |
+          BEST_XCODE=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$BEST_XCODE" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "Active iPhoneOS SDK: $SDK_VER"
+          SDK_MAJOR=${SDK_VER%%.*}
+          if [ "$SDK_MAJOR" -lt 26 ]; then
+            echo "Error: iOS 26+ SDK is required for native Liquid Glass APIs, found $SDK_VER!"
+            exit 1
+          fi
 
       - name: Install XcodeGen
         run: brew install xcodegen
