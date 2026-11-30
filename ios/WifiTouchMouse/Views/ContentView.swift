@@ -3,6 +3,7 @@ import UIKit
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var modeGlassNamespace
 
@@ -17,6 +18,10 @@ struct ContentView: View {
     @State private var showManualIPSheet: Bool = false
     @State private var manualIPInput: String = ""
     @State private var touchGlowNormalized: CGPoint? = nil
+
+    private var isDark: Bool {
+        colorScheme == .dark
+    }
 
     private var transportMode: TransportMode {
         TransportMode(rawValue: transportModeRaw) ?? .wifi
@@ -42,13 +47,43 @@ struct ContentView: View {
         transportMode == .wifi ? client.isRightButtonHeld : bleClient.isRightButtonHeld
     }
 
-    // 深海蓝/靛紫配色基调
-    private let bgDeep = Color(red: 0.032, green: 0.048, blue: 0.115)
-    private let trackpadWellTop = Color(red: 0.038, green: 0.056, blue: 0.125)
-    private let trackpadWellBottom = Color(red: 0.058, green: 0.068, blue: 0.165)
-    private let accentCyan = Color(red: 0.45, green: 0.88, blue: 1.0)
-    private let accentIndigo = Color(red: 0.48, green: 0.52, blue: 1.0)
-    private let accentViolet = Color(red: 0.72, green: 0.58, blue: 1.0)
+    // MARK: - 浅色 / 深色双态自适应视觉色板
+
+    private var accentCyan: Color {
+        isDark
+            ? Color(red: 0.48, green: 0.90, blue: 1.0)
+            : Color(red: 0.03, green: 0.48, blue: 0.78)
+    }
+
+    private var prominentCyanTint: Color {
+        isDark
+            ? Color(red: 0.08, green: 0.60, blue: 0.88)
+            : Color(red: 0.04, green: 0.50, blue: 0.84)
+    }
+
+    private var accentIndigo: Color {
+        isDark
+            ? Color(red: 0.52, green: 0.58, blue: 1.0)
+            : Color(red: 0.30, green: 0.35, blue: 0.88)
+    }
+
+    private var accentViolet: Color {
+        isDark
+            ? Color(red: 0.74, green: 0.60, blue: 1.0)
+            : Color(red: 0.44, green: 0.32, blue: 0.82)
+    }
+
+    private var trackpadWellTop: Color {
+        isDark
+            ? Color(red: 0.036, green: 0.054, blue: 0.122).opacity(0.84)
+            : Color(red: 0.895, green: 0.922, blue: 0.962).opacity(0.72)
+    }
+
+    private var trackpadWellBottom: Color {
+        isDark
+            ? Color(red: 0.056, green: 0.066, blue: 0.162).opacity(0.76)
+            : Color(red: 0.945, green: 0.955, blue: 0.985).opacity(0.66)
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -65,13 +100,13 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             LiquidBackdropView(
+                isDark: isDark,
                 reduceMotion: reduceMotion,
                 touchGlow: touchGlowNormalized,
                 isDragLocked: activeIsDragLocked
             )
             .ignoresSafeArea()
         }
-        .preferredColorScheme(.dark)
         .sheet(isPresented: $showManualIPSheet) {
             manualConnectionSheet
         }
@@ -102,11 +137,13 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image(systemName: "cursorarrow")
                 .font(.system(size: 19, weight: .bold))
-                .foregroundStyle(bgDeep)
+                .foregroundStyle(isDark ? Color(red: 0.032, green: 0.048, blue: 0.115) : .white)
                 .frame(width: 38, height: 38)
                 .background(
                     LinearGradient(
-                        colors: [accentCyan, accentViolet],
+                        colors: isDark
+                            ? [Color(red: 0.45, green: 0.88, blue: 1.0), Color(red: 0.72, green: 0.58, blue: 1.0)]
+                            : [Color(red: 0.08, green: 0.58, blue: 0.92), Color(red: 0.44, green: 0.36, blue: 0.90)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
@@ -116,7 +153,7 @@ struct ContentView: View {
 
             Text("无线触控板")
                 .font(.system(size: 23, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .accessibilityAddTraits(.isHeader)
 
             Spacer(minLength: 0)
@@ -131,6 +168,10 @@ struct ContentView: View {
             HStack(spacing: 4) {
                 ForEach(TransportMode.allCases) { mode in
                     let selected = transportMode == mode
+                    let selectedTint = isDark
+                        ? Color(red: 0.14, green: 0.64, blue: 0.92).opacity(0.55)
+                        : Color(red: 0.05, green: 0.52, blue: 0.86).opacity(0.84)
+
                     Button {
                         guard transportMode != mode else { return }
                         triggerMediumHaptic()
@@ -144,13 +185,13 @@ struct ContentView: View {
                             Text(mode.title)
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .foregroundStyle(selected ? .white : .white.opacity(0.74))
+                        .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary.opacity(0.76)))
                         .padding(.horizontal, 11)
                         .frame(height: 30)
                         .contentShape(Capsule())
                         .glassEffect(
                             selected
-                                ? .regular.tint(accentCyan.opacity(0.45)).interactive()
+                                ? .regular.tint(selectedTint).interactive()
                                 : .regular.interactive(),
                             in: .capsule
                         )
@@ -172,11 +213,11 @@ struct ContentView: View {
                     Circle()
                         .fill(statusIndicatorColor)
                         .frame(width: 9, height: 9)
-                        .shadow(color: statusIndicatorColor.opacity(0.75), radius: 5)
+                        .shadow(color: statusIndicatorColor.opacity(isDark ? 0.75 : 0.45), radius: 4)
 
                     Text(activeConnectionState.statusLabel)
                         .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.95))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -192,12 +233,12 @@ struct ContentView: View {
                             } label: {
                                 Image(systemName: discovery.isScanning ? "antenna.radiowaves.left.and.right" : "arrow.clockwise")
                                     .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(discovery.isScanning ? AnyShapeStyle(accentCyan) : AnyShapeStyle(.primary))
                                     .frame(width: 18, height: 18)
                             }
                             .buttonStyle(.glass)
                             .buttonBorderShape(.circle)
                             .controlSize(.small)
-                            .tint(discovery.isScanning ? accentCyan : nil)
                             .accessibilityLabel("重新扫描局域网电脑")
 
                             Button {
@@ -211,7 +252,7 @@ struct ContentView: View {
                             .buttonStyle(.glassProminent)
                             .buttonBorderShape(.capsule)
                             .controlSize(.small)
-                            .tint(Color(red: 0.08, green: 0.60, blue: 0.88))
+                            .tint(prominentCyanTint)
                         } else {
                             Button {
                                 triggerLightHaptic()
@@ -223,12 +264,12 @@ struct ContentView: View {
                             } label: {
                                 Image(systemName: bleClient.isScanning ? "dot.radiowaves.left.and.right" : "arrow.clockwise")
                                     .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(bleClient.isScanning ? AnyShapeStyle(accentCyan) : AnyShapeStyle(.primary))
                                     .frame(width: 18, height: 18)
                             }
                             .buttonStyle(.glass)
                             .buttonBorderShape(.circle)
                             .controlSize(.small)
-                            .tint(bleClient.isScanning ? accentCyan : nil)
                             .accessibilityLabel("扫描蓝牙电脑")
 
                             if bleClient.connectionState.isConnected {
@@ -242,7 +283,7 @@ struct ContentView: View {
                                 .buttonStyle(.glassProminent)
                                 .buttonBorderShape(.capsule)
                                 .controlSize(.small)
-                                .tint(Color.red.opacity(0.75))
+                                .tint(Color.red.opacity(isDark ? 0.78 : 0.85))
                             }
                         }
                     }
@@ -271,7 +312,7 @@ struct ContentView: View {
                                         Text(discovery.isScanning ? "正在搜索同一 Wi-Fi 下的电脑..." : "未发现电脑 · 点此重扫或点右上角手动输入 IP")
                                             .font(.system(size: 11.5))
                                     }
-                                    .foregroundStyle(.white.opacity(0.78))
+                                    .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.glass)
                                 .buttonBorderShape(.capsule)
@@ -289,10 +330,10 @@ struct ContentView: View {
                                                 .foregroundStyle(isSelected ? .green : accentCyan)
                                             Text(host.hostname)
                                                 .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(.white.opacity(0.95))
+                                                .foregroundStyle(.primary)
                                             Text(host.ip)
                                                 .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(.white.opacity(0.65))
+                                                .foregroundStyle(.secondary)
                                         }
                                     }
                                     .buttonStyle(.glass)
@@ -319,7 +360,7 @@ struct ContentView: View {
                                         Text(bleClient.bluetoothStatusHint.isEmpty ? "点此扫描附近蓝牙电脑" : bleClient.bluetoothStatusHint)
                                             .font(.system(size: 11.5))
                                     }
-                                    .foregroundStyle(.white.opacity(0.78))
+                                    .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.glass)
                                 .buttonBorderShape(.capsule)
@@ -337,10 +378,10 @@ struct ContentView: View {
                                                 .foregroundStyle(isSelected ? .green : accentCyan)
                                             Text(host.name)
                                                 .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(.white.opacity(0.95))
+                                                .foregroundStyle(.primary)
                                             Text("\(host.rssi)dB")
                                                 .font(.system(size: 10, design: .monospaced))
-                                                .foregroundStyle(.white.opacity(0.65))
+                                                .foregroundStyle(.secondary)
                                         }
                                     }
                                     .buttonStyle(.glass)
@@ -360,10 +401,10 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "cursorarrow.motionlines")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(.secondary)
 
                     Slider(value: $sensitivity, in: 0.5...3.0, step: 0.1)
-                        .tint(.cyan)
+                        .tint(accentCyan)
 
                     Text(String(format: "%.1fx", sensitivity))
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -377,12 +418,12 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Text("滚轮反转")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.84))
+                        .foregroundStyle(.primary.opacity(0.86))
                         .fixedSize()
 
                     Toggle("滚轮反转", isOn: $invertScroll)
                         .labelsHidden()
-                        .tint(.cyan)
+                        .tint(accentCyan)
                 }
             }
         }
@@ -391,7 +432,7 @@ struct ContentView: View {
         .glassEffect(.regular, in: .rect(cornerRadius: 20))
     }
 
-    // MARK: - 中央大面积沉降式触控区（保持低延迟与清晰度，仅边缘保留极轻 .clear 玻璃层次）
+    // MARK: - 中央大面积沉降式触控区（深浅双态沉降质感 + 边缘极轻 .clear 玻璃层次）
 
     private var trackpadArea: some View {
         let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
@@ -399,22 +440,27 @@ struct ContentView: View {
         let highlight = activeIsDragLocked ? accentIndigo : activeIsRightButtonHeld ? accentViolet : accentCyan
 
         return ZStack {
-            // 深色沉降底面，与上下悬浮液态玻璃形成立体反差
+            // 沉降式基底：深色为深海暗面，浅色为浅雾灰/珍珠白柔面
             shape
                 .fill(
                     LinearGradient(
-                        colors: [trackpadWellTop.opacity(0.84), trackpadWellBottom.opacity(0.76)],
+                        colors: [trackpadWellTop, trackpadWellBottom],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
-                .shadow(color: .black.opacity(0.45), radius: 12, x: 0, y: 6)
+                .shadow(
+                    color: isDark ? .black.opacity(0.45) : Color(red: 0.34, green: 0.44, blue: 0.62).opacity(0.14),
+                    radius: isDark ? 12 : 8,
+                    x: 0,
+                    y: isDark ? 6 : 3
+                )
 
-            // 极轻 .clear 原生透明玻璃折射边界（不厚重、不发糊）
+            // 边缘极轻 .clear 原生透明玻璃折射边界（低延迟、不发糊）
             shape
                 .fill(.clear)
                 .glassEffect(
-                    active ? .clear.tint(highlight.opacity(0.22)) : .clear,
+                    active ? .clear.tint(highlight.opacity(isDark ? 0.24 : 0.20)) : .clear,
                     in: .rect(cornerRadius: 28)
                 )
                 .allowsHitTesting(false)
@@ -445,15 +491,15 @@ struct ContentView: View {
             VStack(spacing: 5) {
                 Image(systemName: activeIsDragLocked ? "lock.fill" : "computermouse")
                     .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(highlight.opacity(active ? 1 : 0.78))
+                    .foregroundStyle(highlight.opacity(active ? 1.0 : (isDark ? 0.84 : 0.88)))
                     .padding(.bottom, 4)
                     .accessibilityHidden(true)
                 Text(activeIsDragLocked ? "拖拽锁定中" : "触控区")
                     .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
+                    .foregroundStyle(.primary)
                 Text(activeIsDragLocked ? "单指滑动拖拽或框选" : "单指轻点左键 · 双指轻点右键\n双指滑动滚动")
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.68))
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
             .allowsHitTesting(false)
@@ -461,7 +507,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - 底部 8 颗操作按键（统一包裹在同一 GlassEffectContainer 内，原生流体融合 + 交互光影）
+    // MARK: - 底部 8 颗操作按键（统一包裹在同一 GlassEffectContainer 内，深浅双态高对比度校准）
 
     private var bottomControlDeck: some View {
         GlassEffectContainer(spacing: 12) {
@@ -474,13 +520,24 @@ struct ContentView: View {
     }
 
     private var shortcutButtons: some View {
-        HStack(spacing: 10) {
+        let deleteGlassTint = isDark ? Color.red.opacity(0.50) : Color.red.opacity(0.24)
+        let deleteForeground: Color = {
+            if isDark {
+                return activeIsConnected ? .white : Color(red: 1.0, green: 0.80, blue: 0.82).opacity(0.58)
+            } else {
+                let crimson = Color(red: 0.72, green: 0.10, blue: 0.16)
+                return activeIsConnected ? crimson : crimson.opacity(0.45)
+            }
+        }()
+
+        return HStack(spacing: 10) {
             liquidActionButton("复制", icon: "doc.on.doc", action: sendCopy)
             liquidActionButton("粘贴", icon: "doc.on.clipboard", action: sendPaste)
             liquidActionButton(
                 "删除",
                 icon: "delete.left",
-                tint: Color.red.opacity(0.45),
+                glassTint: deleteGlassTint,
+                foregroundOverride: deleteForeground,
                 repeatable: true,
                 action: sendBackspace
             )
@@ -505,21 +562,30 @@ struct ContentView: View {
     private func liquidActionButton(
         _ title: String,
         icon: String,
-        tint: Color? = nil,
+        glassTint: Color? = nil,
+        foregroundOverride: Color? = nil,
         repeatable: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
+        let defaultForeground: AnyShapeStyle = {
+            if isDark {
+                return AnyShapeStyle(activeIsConnected ? Color.white.opacity(0.96) : Color.white.opacity(0.46))
+            } else {
+                return AnyShapeStyle(activeIsConnected ? Color.primary.opacity(0.92) : Color.primary.opacity(0.38))
+            }
+        }()
+
         let btn = Button {
             triggerMediumHaptic()
             action()
         } label: {
             Label(title, systemImage: icon)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(activeIsConnected ? .white.opacity(0.95) : .white.opacity(0.38))
+                .foregroundStyle(foregroundOverride.map { AnyShapeStyle($0) } ?? defaultForeground)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Capsule())
                 .glassEffect(
-                    tint != nil ? .regular.tint(tint!).interactive() : .regular.interactive(),
+                    glassTint != nil ? .regular.tint(glassTint!).interactive() : .regular.interactive(),
                     in: .capsule
                 )
         }
@@ -533,10 +599,15 @@ struct ContentView: View {
     }
 
     private var bottomPhysicalButtons: some View {
-        HStack(spacing: 10) {
+        let dragLockedTint = isDark
+            ? Color.indigo.opacity(0.78)
+            : Color(red: 0.30, green: 0.34, blue: 0.92).opacity(0.84)
+
+        return HStack(spacing: 10) {
             PhysicalMouseButton(
                 title: "左键",
                 subtitle: nil,
+                isDark: isDark,
                 isHighlighted: activeIsLeftButtonHeld || activeIsDragLocked,
                 highlightColor: activeIsDragLocked ? accentIndigo : accentCyan,
                 onPressDown: {
@@ -563,13 +634,17 @@ struct ContentView: View {
                     Text(activeIsDragLocked ? "释放拖拽" : "拖拽锁定")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                .foregroundStyle(.white.opacity(0.95))
+                .foregroundStyle(
+                    activeIsDragLocked
+                        ? AnyShapeStyle(.white)
+                        : AnyShapeStyle(isDark ? Color.white.opacity(0.96) : Color.primary.opacity(0.92))
+                )
                 .frame(width: 88)
                 .frame(maxHeight: .infinity)
                 .contentShape(Capsule())
                 .glassEffect(
                     activeIsDragLocked
-                        ? .regular.tint(Color.indigo.opacity(0.75)).interactive()
+                        ? .regular.tint(dragLockedTint).interactive()
                         : .regular.interactive(),
                     in: .capsule
                 )
@@ -579,6 +654,7 @@ struct ContentView: View {
             PhysicalMouseButton(
                 title: "右键",
                 subtitle: nil,
+                isDark: isDark,
                 isHighlighted: activeIsRightButtonHeld,
                 highlightColor: accentViolet,
                 onPressDown: {
@@ -593,7 +669,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 手动输入 IP 连接弹窗（原生液态玻璃风格）
+    // MARK: - 手动输入 IP 连接弹窗（全自适应原生液态玻璃风格）
 
     private var manualConnectionSheet: some View {
         NavigationStack {
@@ -601,13 +677,14 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("电脑局域网 IP 地址")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.78))
+                        .foregroundStyle(.secondary)
 
                     TextField("例如：192.168.1.100", text: $manualIPInput)
                         .keyboardType(.numbersAndPunctuation)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .font(.system(size: 17, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .glassEffect(.regular, in: .rect(cornerRadius: 14))
@@ -627,7 +704,7 @@ struct ContentView: View {
                         }
                         .buttonStyle(.glassProminent)
                         .buttonBorderShape(.capsule)
-                        .tint(Color(red: 0.08, green: 0.60, blue: 0.88))
+                        .tint(prominentCyanTint)
 
                         if client.connectionState.isConnected {
                             Button {
@@ -649,7 +726,7 @@ struct ContentView: View {
 
                 Text("请确保 Windows 电脑端已运行，且手机与电脑处于同一局域网 Wi-Fi（默认端口 UDP 50000 / TCP 50001）。")
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.60))
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Spacer()
@@ -666,7 +743,6 @@ struct ContentView: View {
             }
         }
         .presentationDetents([.height(280)])
-        .preferredColorScheme(.dark)
     }
 
     // MARK: - 辅助方法与双模指令路由
@@ -749,7 +825,7 @@ struct ContentView: View {
         case .connected:
             return Color(red: 0.133, green: 0.773, blue: 0.369)
         case .connecting:
-            return Color(red: 1.0, green: 0.78, blue: 0.38)
+            return isDark ? Color(red: 1.0, green: 0.78, blue: 0.38) : Color(red: 0.90, green: 0.56, blue: 0.08)
         case .disconnected:
             return Color.gray
         case .failed:
@@ -768,11 +844,44 @@ struct ContentView: View {
     }
 }
 
-/// 底层流动深蓝/靛紫 MeshGradient + 触控跟手环境光晕，为上层液态玻璃提供丰富的实时折射色彩层次
+/// 底层流动 MeshGradient + 触控跟手环境光晕（支持深海蓝靛紫深色 / 冰白浅天蓝薰衣草浅色双态自动切换）
 private struct LiquidBackdropView: View {
+    let isDark: Bool
     let reduceMotion: Bool
     let touchGlow: CGPoint?
     let isDragLocked: Bool
+
+    private var darkColors: [Color] {
+        [
+            Color(red: 0.035, green: 0.068, blue: 0.165),
+            Color(red: 0.065, green: 0.150, blue: 0.305),
+            Color(red: 0.055, green: 0.075, blue: 0.215),
+
+            Color(red: 0.045, green: 0.120, blue: 0.245),
+            Color(red: 0.115, green: 0.110, blue: 0.310),
+            Color(red: 0.135, green: 0.085, blue: 0.275),
+
+            Color(red: 0.030, green: 0.055, blue: 0.140),
+            Color(red: 0.120, green: 0.080, blue: 0.285),
+            Color(red: 0.050, green: 0.115, blue: 0.265)
+        ]
+    }
+
+    private var lightColors: [Color] {
+        [
+            Color(red: 0.935, green: 0.965, blue: 0.998),
+            Color(red: 0.835, green: 0.925, blue: 0.992),
+            Color(red: 0.905, green: 0.928, blue: 0.995),
+
+            Color(red: 0.860, green: 0.942, blue: 0.994),
+            Color(red: 0.905, green: 0.888, blue: 0.988),
+            Color(red: 0.932, green: 0.896, blue: 0.985),
+
+            Color(red: 0.945, green: 0.968, blue: 0.998),
+            Color(red: 0.888, green: 0.882, blue: 0.984),
+            Color(red: 0.848, green: 0.938, blue: 0.992)
+        ]
+    }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { timeline in
@@ -791,51 +900,59 @@ private struct LiquidBackdropView: View {
                         SIMD2<Float>(0.0, 0.45),  SIMD2<Float>(driftX, driftY), SIMD2<Float>(1.0, 0.52),
                         SIMD2<Float>(0.0, 1.0),   SIMD2<Float>(botMidX, 1.0), SIMD2<Float>(1.0, 1.0)
                     ],
-                    colors: [
-                        Color(red: 0.035, green: 0.068, blue: 0.165),
-                        Color(red: 0.065, green: 0.150, blue: 0.305),
-                        Color(red: 0.055, green: 0.075, blue: 0.215),
-
-                        Color(red: 0.045, green: 0.120, blue: 0.245),
-                        Color(red: 0.115, green: 0.110, blue: 0.310),
-                        Color(red: 0.135, green: 0.085, blue: 0.275),
-
-                        Color(red: 0.030, green: 0.055, blue: 0.140),
-                        Color(red: 0.120, green: 0.080, blue: 0.285),
-                        Color(red: 0.050, green: 0.115, blue: 0.265)
-                    ]
+                    colors: isDark ? darkColors : lightColors
                 )
 
-                // 触控区滑动时在底层投射一团低饱和度柔和跟手光晕，供周边液态玻璃边缘实时折射
+                // 触控区滑动跟手光晕：收紧半径并微调边缘对比度，令深浅两态下四周玻璃折射更灵动
                 if let glow = touchGlow {
-                    let glowColor = isDragLocked
-                        ? Color(red: 0.38, green: 0.46, blue: 0.98)
-                        : Color(red: 0.24, green: 0.72, blue: 0.96)
-                    RadialGradient(
-                        colors: [
-                            glowColor.opacity(0.28),
-                            Color(red: 0.46, green: 0.30, blue: 0.84).opacity(0.14),
-                            .clear
-                        ],
-                        center: UnitPoint(
-                            x: 0.12 + glow.x * 0.76,
-                            y: 0.26 + glow.y * 0.46
-                        ),
-                        startRadius: 16,
-                        endRadius: 270
+                    let center = UnitPoint(
+                        x: 0.12 + glow.x * 0.76,
+                        y: 0.26 + glow.y * 0.46
                     )
-                    .blendMode(.screen)
-                    .animation(.easeOut(duration: 0.20), value: touchGlow)
+
+                    if isDark {
+                        let primary = isDragLocked
+                            ? Color(red: 0.40, green: 0.48, blue: 1.0)
+                            : Color(red: 0.24, green: 0.76, blue: 0.98)
+                        RadialGradient(
+                            colors: [
+                                primary.opacity(0.35),
+                                Color(red: 0.48, green: 0.32, blue: 0.88).opacity(0.16),
+                                .clear
+                            ],
+                            center: center,
+                            startRadius: 10,
+                            endRadius: 215
+                        )
+                        .blendMode(.screen)
+                        .animation(.easeOut(duration: 0.18), value: touchGlow)
+                    } else {
+                        let primary = isDragLocked
+                            ? Color(red: 0.36, green: 0.42, blue: 0.95)
+                            : Color(red: 0.14, green: 0.66, blue: 0.96)
+                        RadialGradient(
+                            colors: [
+                                primary.opacity(0.24),
+                                Color(red: 0.56, green: 0.48, blue: 0.94).opacity(0.11),
+                                .clear
+                            ],
+                            center: center,
+                            startRadius: 10,
+                            endRadius: 210
+                        )
+                        .animation(.easeOut(duration: 0.18), value: touchGlow)
+                    }
                 }
             }
         }
     }
 }
 
-/// 物理按压风格鼠标按键：按下即发送 down，松手即发送 up，表面采用真·原生交互液态玻璃
+/// 物理按压风格鼠标按键：按下即发送 down，松手即发送 up，表面采用真·原生交互液态玻璃（深浅双态自适应）
 private struct PhysicalMouseButton: View {
     let title: String
     let subtitle: String?
+    let isDark: Bool
     let isHighlighted: Bool
     let highlightColor: Color
     let onPressDown: () -> Void
@@ -844,21 +961,24 @@ private struct PhysicalMouseButton: View {
     @State private var isPressed = false
 
     var body: some View {
+        let active = isHighlighted || isPressed
+        let activeTintOpacity: Double = isDark ? 0.52 : 0.28
+
         VStack(spacing: 2) {
             Text(title)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.95))
+                .foregroundStyle(isDark ? AnyShapeStyle(Color.white.opacity(0.96)) : AnyShapeStyle(.primary))
             if let subtitle {
                 Text(subtitle)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.62))
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Capsule())
         .glassEffect(
-            (isHighlighted || isPressed)
-                ? .regular.tint(highlightColor.opacity(0.52)).interactive()
+            active
+                ? .regular.tint(highlightColor.opacity(activeTintOpacity)).interactive()
                 : .regular.interactive(),
             in: .capsule
         )

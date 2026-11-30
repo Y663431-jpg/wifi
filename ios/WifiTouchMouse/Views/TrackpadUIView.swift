@@ -106,16 +106,22 @@ final class TrackpadCanvasView: UIView {
         contentMode = .redraw
         tapFeedback.prepare()
         rightTapFeedback.prepare()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.setNeedsDisplay()
+        }
     }
 
-    // MARK: - 轻量化触控视觉点绘制
+    // MARK: - 轻量化触控视觉点绘制（自动响应浅色 / 深色系统外观）
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let isDark = traitCollection.userInterfaceStyle == .dark
 
         // 柔和点阵纹理，提升实体触控板质感
         let spacing: CGFloat = 21
-        let dotColor = UIColor(red: 0.71, green: 0.80, blue: 1, alpha: 0.16).cgColor
+        let dotColor = isDark
+            ? UIColor(red: 0.71, green: 0.80, blue: 1.0, alpha: 0.16).cgColor
+            : UIColor(red: 0.24, green: 0.32, blue: 0.46, alpha: 0.17).cgColor
         ctx.setFillColor(dotColor)
         var y: CGFloat = spacing
         while y < rect.height - 12 {
@@ -127,20 +133,30 @@ final class TrackpadCanvasView: UIView {
             y += spacing
         }
 
-        // 实时绘制当前手指接触点的微光反馈
-        let glowBase: UIColor = isDragLocked
-            ? UIColor(red: 0.45, green: 0.56, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.45, green: 0.88, blue: 1.0, alpha: 1.0)
+        // 实时绘制当前手指接触点的微光反馈（浅色下加深对比，白天清晰可见）
+        let glowBase: UIColor
+        if isDark {
+            glowBase = isDragLocked
+                ? UIColor(red: 0.48, green: 0.56, blue: 1.0, alpha: 1.0)
+                : UIColor(red: 0.45, green: 0.88, blue: 1.0, alpha: 1.0)
+        } else {
+            glowBase = isDragLocked
+                ? UIColor(red: 0.30, green: 0.35, blue: 0.88, alpha: 1.0)
+                : UIColor(red: 0.04, green: 0.50, blue: 0.84, alpha: 1.0)
+        }
+
+        let fillAlpha: CGFloat = isDark ? 0.16 : 0.18
+        let strokeAlpha: CGFloat = isDark ? 0.88 : 0.82
 
         for touch in activeTouches {
             let p = touch.location(in: self)
             let outerRect = CGRect(x: p.x - 28, y: p.y - 28, width: 56, height: 56)
-            ctx.setFillColor(glowBase.withAlphaComponent(0.14).cgColor)
+            ctx.setFillColor(glowBase.withAlphaComponent(fillAlpha).cgColor)
             ctx.fillEllipse(in: outerRect)
 
             let ringRect = CGRect(x: p.x - 24, y: p.y - 24, width: 48, height: 48)
-            ctx.setStrokeColor(glowBase.withAlphaComponent(0.85).cgColor)
-            ctx.setLineWidth(1.5)
+            ctx.setStrokeColor(glowBase.withAlphaComponent(strokeAlpha).cgColor)
+            ctx.setLineWidth(1.6)
             ctx.strokeEllipse(in: ringRect)
         }
     }
