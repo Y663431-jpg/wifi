@@ -75,13 +75,13 @@ struct ContentView: View {
 
     private var trackpadWellTop: Color {
         isDark
-            ? Color(red: 0.036, green: 0.054, blue: 0.122).opacity(0.84)
+            ? Color(red: 0.059, green: 0.059, blue: 0.067) // #0F0F11 中性极深炭黑
             : Color(red: 0.895, green: 0.922, blue: 0.962).opacity(0.72)
     }
 
     private var trackpadWellBottom: Color {
         isDark
-            ? Color(red: 0.056, green: 0.066, blue: 0.162).opacity(0.76)
+            ? Color(red: 0.078, green: 0.078, blue: 0.086) // #141416 中性极深炭黑
             : Color(red: 0.945, green: 0.955, blue: 0.985).opacity(0.66)
     }
 
@@ -137,7 +137,7 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image(systemName: "cursorarrow")
                 .font(.system(size: 19, weight: .bold))
-                .foregroundStyle(isDark ? Color(red: 0.032, green: 0.048, blue: 0.115) : .white)
+                .foregroundStyle(isDark ? Color.black : .white)
                 .frame(width: 38, height: 38)
                 .background(
                     LinearGradient(
@@ -437,10 +437,28 @@ struct ContentView: View {
     private var trackpadArea: some View {
         let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
         let active = activeIsLeftButtonHeld || activeIsRightButtonHeld || activeIsDragLocked
-        let highlight = activeIsDragLocked ? accentIndigo : activeIsRightButtonHeld ? accentViolet : accentCyan
+        let activeTintColor: Color = {
+            if activeIsDragLocked {
+                return accentIndigo
+            }
+            if isDark {
+                return Color.white.opacity(0.42)
+            }
+            return activeIsRightButtonHeld ? accentViolet : accentCyan
+        }()
+        let iconColor: Color = {
+            if activeIsDragLocked {
+                return accentIndigo
+            }
+            if isDark {
+                return active ? Color.white.opacity(0.95) : Color.white.opacity(0.72)
+            }
+            let lightHighlight = activeIsRightButtonHeld ? accentViolet : accentCyan
+            return lightHighlight.opacity(active ? 1.0 : 0.88)
+        }()
 
         return ZStack {
-            // 沉降式基底：深色为深海暗面，浅色为浅雾灰/珍珠白柔面
+            // 沉降式基底：深色为中性极深炭黑（#0F0F11~#141416，零蓝紫偏色），浅色为浅雾灰/珍珠白柔面
             shape
                 .fill(
                     LinearGradient(
@@ -450,17 +468,17 @@ struct ContentView: View {
                     )
                 )
                 .shadow(
-                    color: isDark ? .black.opacity(0.45) : Color(red: 0.34, green: 0.44, blue: 0.62).opacity(0.14),
-                    radius: isDark ? 12 : 8,
+                    color: isDark ? .black.opacity(0.55) : Color(red: 0.34, green: 0.44, blue: 0.62).opacity(0.14),
+                    radius: isDark ? 10 : 8,
                     x: 0,
-                    y: isDark ? 6 : 3
+                    y: isDark ? 4 : 3
                 )
 
             // 边缘极轻 .clear 原生透明玻璃折射边界（低延迟、不发糊）
             shape
                 .fill(.clear)
                 .glassEffect(
-                    active ? .clear.tint(highlight.opacity(isDark ? 0.24 : 0.20)) : .clear,
+                    active ? .clear.tint(activeTintColor.opacity(isDark ? 0.22 : 0.20)) : .clear,
                     in: .rect(cornerRadius: 28)
                 )
                 .allowsHitTesting(false)
@@ -491,7 +509,7 @@ struct ContentView: View {
             VStack(spacing: 5) {
                 Image(systemName: activeIsDragLocked ? "lock.fill" : "computermouse")
                     .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(highlight.opacity(active ? 1.0 : (isDark ? 0.84 : 0.88)))
+                    .foregroundStyle(iconColor)
                     .padding(.bottom, 4)
                     .accessibilityHidden(true)
                 Text(activeIsDragLocked ? "拖拽锁定中" : "触控区")
@@ -520,10 +538,12 @@ struct ContentView: View {
     }
 
     private var shortcutButtons: some View {
-        let deleteGlassTint = isDark ? Color.red.opacity(0.50) : Color.red.opacity(0.24)
+        let deleteGlassTint = isDark ? Color.red.opacity(0.42) : Color.red.opacity(0.24)
         let deleteForeground: Color = {
             if isDark {
-                return activeIsConnected ? .white : Color(red: 1.0, green: 0.80, blue: 0.82).opacity(0.58)
+                return activeIsConnected
+                    ? Color(red: 1.0, green: 0.86, blue: 0.88)
+                    : Color(red: 1.0, green: 0.62, blue: 0.66).opacity(0.62)
             } else {
                 let crimson = Color(red: 0.72, green: 0.10, blue: 0.16)
                 return activeIsConnected ? crimson : crimson.opacity(0.45)
@@ -569,7 +589,7 @@ struct ContentView: View {
     ) -> some View {
         let defaultForeground: AnyShapeStyle = {
             if isDark {
-                return AnyShapeStyle(activeIsConnected ? Color.white.opacity(0.96) : Color.white.opacity(0.46))
+                return AnyShapeStyle(activeIsConnected ? Color.white.opacity(0.90) : Color.white.opacity(0.48))
             } else {
                 return AnyShapeStyle(activeIsConnected ? Color.primary.opacity(0.92) : Color.primary.opacity(0.38))
             }
@@ -602,6 +622,8 @@ struct ContentView: View {
         let dragLockedTint = isDark
             ? Color.indigo.opacity(0.78)
             : Color(red: 0.30, green: 0.34, blue: 0.92).opacity(0.84)
+        let leftHighlightColor = activeIsDragLocked ? accentIndigo : (isDark ? Color.white : accentCyan)
+        let rightHighlightColor = isDark ? Color.white : accentViolet
 
         return HStack(spacing: 10) {
             PhysicalMouseButton(
@@ -609,7 +631,7 @@ struct ContentView: View {
                 subtitle: nil,
                 isDark: isDark,
                 isHighlighted: activeIsLeftButtonHeld || activeIsDragLocked,
-                highlightColor: activeIsDragLocked ? accentIndigo : accentCyan,
+                highlightColor: leftHighlightColor,
                 onPressDown: {
                     triggerMediumHaptic()
                     if activeIsDragLocked {
@@ -637,7 +659,7 @@ struct ContentView: View {
                 .foregroundStyle(
                     activeIsDragLocked
                         ? AnyShapeStyle(.white)
-                        : AnyShapeStyle(isDark ? Color.white.opacity(0.96) : Color.primary.opacity(0.92))
+                        : AnyShapeStyle(isDark ? Color.white.opacity(0.95) : Color.primary.opacity(0.92))
                 )
                 .frame(width: 88)
                 .frame(maxHeight: .infinity)
@@ -656,7 +678,7 @@ struct ContentView: View {
                 subtitle: nil,
                 isDark: isDark,
                 isHighlighted: activeIsRightButtonHeld,
-                highlightColor: accentViolet,
+                highlightColor: rightHighlightColor,
                 onPressDown: {
                     triggerMediumHaptic()
                     sendRightDown()
@@ -844,28 +866,12 @@ struct ContentView: View {
     }
 }
 
-/// 底层流动 MeshGradient + 触控跟手环境光晕（支持深海蓝靛紫深色 / 冰白浅天蓝薰衣草浅色双态自动切换）
+/// 底层背景：深色模式采用极致 OLED 纯黑 (#000000) + 极克制中性冷白微光，浅色模式保持冰白浅天蓝薰衣草流动 MeshGradient
 private struct LiquidBackdropView: View {
     let isDark: Bool
     let reduceMotion: Bool
     let touchGlow: CGPoint?
     let isDragLocked: Bool
-
-    private var darkColors: [Color] {
-        [
-            Color(red: 0.035, green: 0.068, blue: 0.165),
-            Color(red: 0.065, green: 0.150, blue: 0.305),
-            Color(red: 0.055, green: 0.075, blue: 0.215),
-
-            Color(red: 0.045, green: 0.120, blue: 0.245),
-            Color(red: 0.115, green: 0.110, blue: 0.310),
-            Color(red: 0.135, green: 0.085, blue: 0.275),
-
-            Color(red: 0.030, green: 0.055, blue: 0.140),
-            Color(red: 0.120, green: 0.080, blue: 0.285),
-            Color(red: 0.050, green: 0.115, blue: 0.265)
-        ]
-    }
 
     private var lightColors: [Color] {
         [
@@ -884,49 +890,59 @@ private struct LiquidBackdropView: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { timeline in
-            let t = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate * 0.28
-            let driftX = Float(0.5 + 0.14 * sin(t))
-            let driftY = Float(0.48 + 0.12 * cos(t * 0.83))
-            let topMidX = Float(0.52 + 0.10 * cos(t * 0.65))
-            let botMidX = Float(0.48 + 0.11 * sin(t * 0.72))
-
+        if isDark {
             ZStack {
-                MeshGradient(
-                    width: 3,
-                    height: 3,
-                    points: [
-                        SIMD2<Float>(0.0, 0.0),   SIMD2<Float>(topMidX, 0.0), SIMD2<Float>(1.0, 0.0),
-                        SIMD2<Float>(0.0, 0.45),  SIMD2<Float>(driftX, driftY), SIMD2<Float>(1.0, 0.52),
-                        SIMD2<Float>(0.0, 1.0),   SIMD2<Float>(botMidX, 1.0), SIMD2<Float>(1.0, 1.0)
-                    ],
-                    colors: isDark ? darkColors : lightColors
-                )
+                // 静止态绝对纯黑 (#000000)，与 OLED 手机黑边完全融为一体
+                Color.black
 
-                // 触控区滑动跟手光晕：收紧半径并微调边缘对比度，令深浅两态下四周玻璃折射更灵动
+                // 手指滑动时投射极克制的中性冷白/银灰微光，轻柔点亮四周液态玻璃边缘折射
                 if let glow = touchGlow {
                     let center = UnitPoint(
                         x: 0.12 + glow.x * 0.76,
                         y: 0.26 + glow.y * 0.46
                     )
+                    let primary = isDragLocked
+                        ? Color(red: 0.56, green: 0.54, blue: 0.98).opacity(0.14)
+                        : Color(red: 0.90, green: 0.93, blue: 0.97).opacity(0.11)
+                    RadialGradient(
+                        colors: [
+                            primary,
+                            Color(white: 0.72).opacity(0.04),
+                            .clear
+                        ],
+                        center: center,
+                        startRadius: 8,
+                        endRadius: 205
+                    )
+                    .blendMode(.screen)
+                    .animation(.easeOut(duration: 0.18), value: touchGlow)
+                }
+            }
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { timeline in
+                let t = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate * 0.28
+                let driftX = Float(0.5 + 0.14 * sin(t))
+                let driftY = Float(0.48 + 0.12 * cos(t * 0.83))
+                let topMidX = Float(0.52 + 0.10 * cos(t * 0.65))
+                let botMidX = Float(0.48 + 0.11 * sin(t * 0.72))
 
-                    if isDark {
-                        let primary = isDragLocked
-                            ? Color(red: 0.40, green: 0.48, blue: 1.0)
-                            : Color(red: 0.24, green: 0.76, blue: 0.98)
-                        RadialGradient(
-                            colors: [
-                                primary.opacity(0.35),
-                                Color(red: 0.48, green: 0.32, blue: 0.88).opacity(0.16),
-                                .clear
-                            ],
-                            center: center,
-                            startRadius: 10,
-                            endRadius: 215
+                ZStack {
+                    MeshGradient(
+                        width: 3,
+                        height: 3,
+                        points: [
+                            SIMD2<Float>(0.0, 0.0),   SIMD2<Float>(topMidX, 0.0), SIMD2<Float>(1.0, 0.0),
+                            SIMD2<Float>(0.0, 0.45),  SIMD2<Float>(driftX, driftY), SIMD2<Float>(1.0, 0.52),
+                            SIMD2<Float>(0.0, 1.0),   SIMD2<Float>(botMidX, 1.0), SIMD2<Float>(1.0, 1.0)
+                        ],
+                        colors: lightColors
+                    )
+
+                    if let glow = touchGlow {
+                        let center = UnitPoint(
+                            x: 0.12 + glow.x * 0.76,
+                            y: 0.26 + glow.y * 0.46
                         )
-                        .blendMode(.screen)
-                        .animation(.easeOut(duration: 0.18), value: touchGlow)
-                    } else {
                         let primary = isDragLocked
                             ? Color(red: 0.36, green: 0.42, blue: 0.95)
                             : Color(red: 0.14, green: 0.66, blue: 0.96)
@@ -948,7 +964,7 @@ private struct LiquidBackdropView: View {
     }
 }
 
-/// 物理按压风格鼠标按键：按下即发送 down，松手即发送 up，表面采用真·原生交互液态玻璃（深浅双态自适应）
+/// 物理按压风格鼠标按键：按下即发送 down，松手即发送 up，表面采用真·原生交互液态玻璃（纯黑烟熏 / 浅色冰透双态）
 private struct PhysicalMouseButton: View {
     let title: String
     let subtitle: String?
@@ -962,12 +978,12 @@ private struct PhysicalMouseButton: View {
 
     var body: some View {
         let active = isHighlighted || isPressed
-        let activeTintOpacity: Double = isDark ? 0.52 : 0.28
+        let activeTintOpacity: Double = isDark ? (highlightColor == .white ? 0.22 : 0.55) : 0.28
 
         VStack(spacing: 2) {
             Text(title)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isDark ? AnyShapeStyle(Color.white.opacity(0.96)) : AnyShapeStyle(.primary))
+                .foregroundStyle(isDark ? AnyShapeStyle(Color.white) : AnyShapeStyle(.primary))
             if let subtitle {
                 Text(subtitle)
                     .font(.system(size: 10.5))

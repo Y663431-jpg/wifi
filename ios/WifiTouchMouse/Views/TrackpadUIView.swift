@@ -117,10 +117,10 @@ final class TrackpadCanvasView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let isDark = traitCollection.userInterfaceStyle == .dark
 
-        // 柔和点阵纹理，提升实体触控板质感
+        // 柔和点阵纹理：深色为中性暗灰（纯黑炭底无蓝偏），浅色为极浅冷灰
         let spacing: CGFloat = 21
         let dotColor = isDark
-            ? UIColor(red: 0.71, green: 0.80, blue: 1.0, alpha: 0.16).cgColor
+            ? UIColor(white: 1.0, alpha: 0.13).cgColor
             : UIColor(red: 0.24, green: 0.32, blue: 0.46, alpha: 0.17).cgColor
         ctx.setFillColor(dotColor)
         var y: CGFloat = spacing
@@ -133,20 +133,20 @@ final class TrackpadCanvasView: UIView {
             y += spacing
         }
 
-        // 实时绘制当前手指接触点的微光反馈（浅色下加深对比，白天清晰可见）
+        // 实时绘制当前手指接触点的微光反馈：深色为柔和冷白/极淡冰蓝，浅色为清晰深海青蓝
         let glowBase: UIColor
         if isDark {
             glowBase = isDragLocked
-                ? UIColor(red: 0.48, green: 0.56, blue: 1.0, alpha: 1.0)
-                : UIColor(red: 0.45, green: 0.88, blue: 1.0, alpha: 1.0)
+                ? UIColor(red: 0.56, green: 0.54, blue: 1.0, alpha: 1.0)
+                : UIColor(red: 0.88, green: 0.94, blue: 1.0, alpha: 1.0)
         } else {
             glowBase = isDragLocked
                 ? UIColor(red: 0.30, green: 0.35, blue: 0.88, alpha: 1.0)
                 : UIColor(red: 0.04, green: 0.50, blue: 0.84, alpha: 1.0)
         }
 
-        let fillAlpha: CGFloat = isDark ? 0.16 : 0.18
-        let strokeAlpha: CGFloat = isDark ? 0.88 : 0.82
+        let fillAlpha: CGFloat = isDark ? 0.12 : 0.18
+        let strokeAlpha: CGFloat = isDark ? 0.78 : 0.82
 
         for touch in activeTouches {
             let p = touch.location(in: self)
