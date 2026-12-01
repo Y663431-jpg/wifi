@@ -37,7 +37,7 @@ BLE_INFO_CHAR_UUID = "7F3A0004-9B4C-4E1A-A8F0-5C6D7E8F9A01"
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 # ============================================================================
 # Windows 原生 SendInput 鼠标模拟（user32.dll）
@@ -45,11 +45,16 @@ APP_VERSION = "1.3.0"
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 VK_BACK = 0x08
 VK_CONTROL = 0x11
+VK_ESCAPE = 0x1B
 VK_C = 0x43
 VK_V = 0x56
+VK_LWIN = 0x5B
+VK_OEM_PLUS = 0xBB
+VK_OEM_MINUS = 0xBD
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -189,6 +194,52 @@ class WindowsMouseController:
         with self._state_lock:
             if self._send_inputs(self._make_key_input(VK_BACK), key_up) == 1:
                 self._send_inputs(key_up)
+
+    def _send_win_shortcut(self, virtual_key: int) -> None:
+        """发送 Win + 组合键（用于控制 Windows 原生系统放大镜），内置防卡键释放。"""
+        win_down = self._make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY)
+        win_up = self._make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)
+        key_down = self._make_key_input(virtual_key, 0)
+        key_up = self._make_key_input(virtual_key, KEYEVENTF_KEYUP)
+        with self._state_lock:
+            sent = self._send_inputs(win_down, key_down, key_up, win_up)
+            if sent == 2:
+                self._send_inputs(key_up, win_up)
+            elif sent in (1, 3):
+                self._send_inputs(win_up)
+
+    def _is_magnifier_running(self) -> bool:
+        if self.dry_run or self._user32 is None:
+            return False
+        try:
+            self._user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+            self._user32.FindWindowW.restype = ctypes.c_void_p
+            return bool(self._user32.FindWindowW("MagUIClass", None))
+        except Exception:
+            return False
+
+    def zoom_in(self) -> None:
+        """开启 Windows 放大镜或继续放大一档（Win + +）。"""
+        was_running = self._is_magnifier_running()
+        self._send_win_shortcut(VK_OEM_PLUS)
+        if not self.dry_run and not was_running:
+            # 兜底检查：若快捷键首次未能拉起系统放大镜，直接通过 Shell 启动 magnify.exe
+            def _fallback_launch():
+                time.sleep(0.25)
+                if not self._is_magnifier_running():
+                    try:
+                        ctypes.windll.shell32.ShellExecuteW(None, "open", "magnify.exe", None, None, 1)
+                    except Exception:
+                        pass
+            threading.Thread(target=_fallback_launch, name="Magnify-Fallback", daemon=True).start()
+
+    def zoom_out(self) -> None:
+        """缩小 Windows 放大镜倍率（Win + -）。"""
+        self._send_win_shortcut(VK_OEM_MINUS)
+
+    def zoom_close(self) -> None:
+        """关闭 Windows 放大镜恢复 100% 原大小（Win + Esc）。"""
+        self._send_win_shortcut(VK_ESCAPE)
 
     def move(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
@@ -1218,6 +1269,15 @@ class WifiMouseServer:
         elif cmd == "backspace":
             self.tcp_click_count += 1
             self.mouse.backspace()
+        elif cmd == "zoom_in":
+            self.tcp_click_count += 1
+            self.mouse.zoom_in()
+        elif cmd == "zoom_out":
+            self.tcp_click_count += 1
+            self.mouse.zoom_out()
+        elif cmd == "zoom_close":
+            self.tcp_click_count += 1
+            self.mouse.zoom_close()
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
         elif cmd == "hello":

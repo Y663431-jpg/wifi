@@ -293,6 +293,21 @@ final class BluetoothMouseClient: ObservableObject {
         sendBLECommand("backspace")
     }
 
+    func sendZoomIn() {
+        guard connectionState.isConnected else { return }
+        sendBLECommand("zoom_in")
+    }
+
+    func sendZoomOut() {
+        guard connectionState.isConnected else { return }
+        sendBLECommand("zoom_out")
+    }
+
+    func sendZoomClose() {
+        guard connectionState.isConnected else { return }
+        sendBLECommand("zoom_close")
+    }
+
     func toggleDragLock() {
         if isDragLocked {
             isDragLocked = false

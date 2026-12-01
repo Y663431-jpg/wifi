@@ -525,16 +525,63 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - 底部 8 颗操作按键（统一包裹在同一 GlassEffectContainer 内，深浅双态高对比度校准）
+    // MARK: - 底部操作按键区（统一包裹在同一 GlassEffectContainer 内，含放大镜 / 编辑 / 键鼠 / 滚轮）
 
     private var bottomControlDeck: some View {
         GlassEffectContainer(spacing: 12) {
-            VStack(spacing: 10) {
-                shortcutButtons.frame(height: 46)
-                bottomPhysicalButtons.frame(height: 58)
-                scrollButtons.frame(height: 46)
+            VStack(spacing: 9) {
+                magnifierButtons.frame(height: 46)
+                shortcutButtons.frame(height: 44)
+                bottomPhysicalButtons.frame(height: 56)
+                scrollButtons.frame(height: 44)
             }
         }
+    }
+
+    private var magnifierButtons: some View {
+        let zoomInTint = isDark
+            ? Color.cyan.opacity(0.32)
+            : Color(red: 0.04, green: 0.52, blue: 0.86).opacity(0.20)
+        let zoomInForeground: Color = {
+            if isDark {
+                return activeIsConnected ? .white : Color.white.opacity(0.48)
+            } else {
+                let deepCyan = Color(red: 0.02, green: 0.42, blue: 0.72)
+                return activeIsConnected ? deepCyan : deepCyan.opacity(0.45)
+            }
+        }()
+
+        return HStack(spacing: 10) {
+            liquidActionButton(
+                "放大",
+                icon: "plus.magnifyingglass",
+                glassTint: zoomInTint,
+                foregroundOverride: zoomInForeground,
+                fontSize: 15,
+                action: sendZoomIn
+            )
+            .accessibilityLabel("放大电脑屏幕")
+            .accessibilityHint("开启电脑放大镜或继续放大屏幕画面")
+
+            liquidActionButton(
+                "缩小",
+                icon: "minus.magnifyingglass",
+                fontSize: 15,
+                action: sendZoomOut
+            )
+            .accessibilityLabel("缩小电脑屏幕")
+            .accessibilityHint("降低电脑放大镜倍率")
+
+            liquidActionButton(
+                "关放大",
+                icon: "xmark.circle",
+                fontSize: 15,
+                action: sendZoomClose
+            )
+            .accessibilityLabel("关闭电脑放大镜")
+            .accessibilityHint("退出电脑放大镜并恢复正常大小")
+        }
+        .disabled(!activeIsConnected)
     }
 
     private var shortcutButtons: some View {
@@ -584,6 +631,7 @@ struct ContentView: View {
         icon: String,
         glassTint: Color? = nil,
         foregroundOverride: Color? = nil,
+        fontSize: CGFloat = 14,
         repeatable: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
@@ -600,7 +648,7 @@ struct ContentView: View {
             action()
         } label: {
             Label(title, systemImage: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: fontSize, weight: .semibold))
                 .foregroundStyle(foregroundOverride.map { AnyShapeStyle($0) } ?? defaultForeground)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Capsule())
@@ -836,6 +884,18 @@ struct ContentView: View {
 
     private func sendBackspace() {
         if transportMode == .wifi { client.sendBackspace() } else { bleClient.sendBackspace() }
+    }
+
+    private func sendZoomIn() {
+        if transportMode == .wifi { client.sendZoomIn() } else { bleClient.sendZoomIn() }
+    }
+
+    private func sendZoomOut() {
+        if transportMode == .wifi { client.sendZoomOut() } else { bleClient.sendZoomOut() }
+    }
+
+    private func sendZoomClose() {
+        if transportMode == .wifi { client.sendZoomClose() } else { bleClient.sendZoomClose() }
     }
 
     private func toggleDragLock() {

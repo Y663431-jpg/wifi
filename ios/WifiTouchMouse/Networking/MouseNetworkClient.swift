@@ -243,6 +243,21 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("backspace")
     }
 
+    func sendZoomIn() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("zoom_in")
+    }
+
+    func sendZoomOut() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("zoom_out")
+    }
+
+    func sendZoomClose() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("zoom_close")
+    }
+
     func toggleDragLock() {
         if isDragLocked {
             isDragLocked = false
