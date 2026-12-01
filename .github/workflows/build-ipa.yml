@@ -6,11 +6,16 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS Runner label"
+        required: false
+        default: "macos-26-intel"
 
 jobs:
   build-ipa:
     name: Compile WifiTouchMouse.ipa
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
 
     steps:
       - name: Checkout repository
