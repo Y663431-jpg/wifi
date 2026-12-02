@@ -81,13 +81,11 @@ final class TrackpadCanvasView: UIView {
     private var lastTwoFingerCenter: CGPoint = .zero
     private var hasScrolledBeyondTap: Bool = false
 
-    // 亚像素余数累加器（防止慢滑或慢滚丢帧）
+    // 亚像素余数累加器（防止慢滑或慢滚丢帧）与机械棘轮触感位移累计
     private var moveAccumX: Double = 0
     private var moveAccumY: Double = 0
     private var scrollAccumY: Double = 0
-
-    private let tapFeedback = UIImpactFeedbackGenerator(style: .light)
-    private let rightTapFeedback = UIImpactFeedbackGenerator(style: .medium)
+    private var scrollHapticAccumPts: Double = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -104,8 +102,7 @@ final class TrackpadCanvasView: UIView {
         isMultipleTouchEnabled = true
         isExclusiveTouch = true
         contentMode = .redraw
-        tapFeedback.prepare()
-        rightTapFeedback.prepare()
+        HapticManager.shared.prepareAll()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
             self.setNeedsDisplay()
         }
@@ -179,6 +176,8 @@ final class TrackpadCanvasView: UIView {
             moveAccumX = 0
             moveAccumY = 0
             scrollAccumY = 0
+            scrollHapticAccumPts = 0
+            HapticManager.shared.prepareAll()
         } else {
             maxTouchCountInSession = max(maxTouchCountInSession, activeTouches.count)
         }
@@ -196,6 +195,8 @@ final class TrackpadCanvasView: UIView {
             twoFingerStartCenter = center
             lastTwoFingerCenter = center
             scrollAccumY = 0
+            scrollHapticAccumPts = 0
+            HapticManager.shared.prepareScroll()
             phase = .twoFinger
         } else if activeTouches.count > 2 {
             phase = .cooldown
@@ -265,12 +266,10 @@ final class TrackpadCanvasView: UIView {
         if activeTouches.isEmpty {
             // 全部手指已离开，判定轻点手势
             if maxTouchCountInSession == 1 && phase == .singleFinger && !hasMovedBeyondTap && elapsed < 0.25 {
-                tapFeedback.impactOccurred(intensity: 0.6)
-                tapFeedback.prepare()
+                HapticManager.shared.tapLeftClick()
                 onLeftClick?()
             } else if maxTouchCountInSession == 2 && (phase == .twoFinger || phase == .cooldown) && !hasScrolledBeyondTap && elapsed < 0.32 {
-                rightTapFeedback.impactOccurred(intensity: 0.75)
-                rightTapFeedback.prepare()
+                HapticManager.shared.tapRightClick()
                 onRightClick?()
             }
             resetSession()
@@ -349,6 +348,12 @@ final class TrackpadCanvasView: UIView {
         let gain = 4.2 * (0.65 + 0.35 * sensitivity)
         scrollAccumY += deltaY * direction * gain
 
+        scrollHapticAccumPts += abs(deltaY)
+        if scrollHapticAccumPts >= 16.0 {
+            scrollHapticAccumPts = scrollHapticAccumPts.truncatingRemainder(dividingBy: 16.0)
+            HapticManager.shared.scrollDetent()
+        }
+
         if abs(scrollAccumY) >= 6.0 {
             let sendDelta = Int(scrollAccumY.rounded(.towardZero))
             if sendDelta != 0 {
@@ -380,5 +385,6 @@ final class TrackpadCanvasView: UIView {
         moveAccumX = 0
         moveAccumY = 0
         scrollAccumY = 0
+        scrollHapticAccumPts = 0
     }
 }
