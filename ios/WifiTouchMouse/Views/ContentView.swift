@@ -703,7 +703,7 @@ struct ContentView: View {
         foregroundOverride: Color? = nil,
         fontSize: CGFloat = 14,
         repeatable: Bool = false,
-        haptic: @escaping () -> Void = { HapticManager.shared.actionTap() },
+        haptic: (@MainActor () -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         let defaultForeground: AnyShapeStyle = {
@@ -715,7 +715,11 @@ struct ContentView: View {
         }()
 
         let btn = Button {
-            haptic()
+            if let haptic {
+                haptic()
+            } else {
+                HapticManager.shared.actionTap()
+            }
             action()
         } label: {
             Label(title, systemImage: icon)
