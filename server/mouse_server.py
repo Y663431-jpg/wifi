@@ -12,7 +12,9 @@ WifiTouchMouse - Windows 局域网无线触控板接收端
 
 import argparse
 import asyncio
+import atexit
 import ctypes
+import ctypes.wintypes as wintypes
 import json
 import os
 import platform
@@ -37,7 +39,11 @@ BLE_INFO_CHAR_UUID = "7F3A0004-9B4C-4E1A-A8F0-5C6D7E8F9A01"
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
+
+ZOOM_LEVELS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
+MONITOR_DEFAULTTONEAREST = 2
+WM_CLOSE = 0x0010
 
 # ============================================================================
 # Windows 原生 SendInput 鼠标模拟（user32.dll）
@@ -114,6 +120,377 @@ class INPUT(ctypes.Structure):
     ]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+class WindowsMagnifierController:
+    """
+    基于 Windows 原生 DWM Magnification.dll 的全屏跟手放大镜引擎：
+    - 直接通过 MagInitialize / MagSetFullscreenTransform / MagShowSystemCursor 控制全屏硬件放大；
+    - 彻底绕开新版本 Windows 更新后 Win + +/- 全局快捷键与 UIPI 拦截导致的失效问题；
+    - 所有 Magnification.dll 调用集中于单一守护线程，60Hz 光标居中跟手，恢复 1.0x 后零功耗休眠；
+    - 若原生 API 初始化失败，自动降级至带扫描码分步热键 + Magnify.exe 兜底方案。
+    """
+
+    def __init__(self, dry_run: bool = False, fallback_send_win=None, log_cb=None):
+        self.dry_run = dry_run or (platform.system() != "Windows")
+        self._fallback_send_win = fallback_send_win
+        self._log_cb = log_cb
+
+        self._lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._done_cond = threading.Condition()
+
+        self._level_index = 0
+        self._target_level = ZOOM_LEVELS[0]
+        self._engine = "dry_run" if self.dry_run else "mag_api"
+        self._last_offset = (0, 0)
+        self._actual_level = 1.0
+        self._actual_offset = (0, 0)
+        self._last_cursor = None
+        self._last_error = 0
+        self._pending_seq = 0
+        self._done_seq = 0
+        self._force_apply = False
+
+        self._user32 = None
+        self._mag = None
+        self._mag_initialized = False
+        self._worker_thread = None
+
+        if not self.dry_run:
+            self._worker_thread = threading.Thread(
+                target=self._worker_loop, name="Magnifier-Worker", daemon=True
+            )
+            self._worker_thread.start()
+            atexit.register(self.shutdown)
+
+    def _emit_log(self, text: str) -> None:
+        if self._log_cb is not None:
+            try:
+                self._log_cb(text)
+            except Exception:
+                pass
+
+    def _init_win_apis(self) -> bool:
+        if self._user32 is None:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+            user32.GetCursorPos.restype = wintypes.BOOL
+            user32.MonitorFromPoint.argtypes = (wintypes.POINT, ctypes.c_uint32)
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
+            user32.GetMonitorInfoW.restype = wintypes.BOOL
+            user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.PostMessageW.argtypes = (wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM)
+            user32.PostMessageW.restype = wintypes.BOOL
+            self._user32 = user32
+
+        if self._mag_initialized:
+            return True
+
+        try:
+            mag = ctypes.WinDLL("Magnification.dll", use_last_error=True)
+            mag.MagInitialize.argtypes = ()
+            mag.MagInitialize.restype = wintypes.BOOL
+            mag.MagUninitialize.argtypes = ()
+            mag.MagUninitialize.restype = wintypes.BOOL
+            mag.MagSetFullscreenTransform.argtypes = (ctypes.c_float, ctypes.c_int, ctypes.c_int)
+            mag.MagSetFullscreenTransform.restype = wintypes.BOOL
+            mag.MagGetFullscreenTransform.argtypes = (
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+            )
+            mag.MagGetFullscreenTransform.restype = wintypes.BOOL
+            mag.MagShowSystemCursor.argtypes = (wintypes.BOOL,)
+            mag.MagShowSystemCursor.restype = wintypes.BOOL
+
+            ctypes.set_last_error(0)
+            if not mag.MagInitialize():
+                self._last_error = ctypes.get_last_error()
+                return False
+
+            self._mag = mag
+            self._mag_initialized = True
+            return True
+        except Exception:
+            self._last_error = ctypes.get_last_error()
+            return False
+
+    def _close_system_magnify_window(self) -> None:
+        if self._user32 is None:
+            return
+        try:
+            hwnd = self._user32.FindWindowW("MagUIClass", None)
+            if hwnd:
+                self._user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        except Exception:
+            pass
+
+    def _get_cursor_and_monitor_bounds(self) -> tuple:
+        pt = wintypes.POINT(0, 0)
+        if not self._user32.GetCursorPos(ctypes.byref(pt)):
+            return 0, 0, 0, 0, 1920, 1080
+
+        hmon = self._user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if self._user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                return pt.x, pt.y, r.left, r.top, r.right, r.bottom
+
+        vx = self._user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        vy = self._user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        vw = max(1, self._user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = max(1, self._user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        return pt.x, pt.y, vx, vy, vx + vw, vy + vh
+
+    def _compute_transform(self, level: float) -> tuple:
+        if level <= 1.0:
+            return 0, 0, (0, 0)
+        cx, cy, left, top, right, bottom = self._get_cursor_and_monitor_bounds()
+        width = max(1, right - left)
+        height = max(1, bottom - top)
+        view_w = width / level
+        view_h = height / level
+        max_x = max(float(left), float(right) - view_w)
+        max_y = max(float(top), float(bottom) - view_h)
+        ox = int(round(max(float(left), min(max_x, float(cx) - view_w / 2.0))))
+        oy = int(round(max(float(top), min(max_y, float(cy) - view_h / 2.0))))
+        return ox, oy, (cx, cy)
+
+    def _read_actual_transform(self) -> None:
+        if not self._mag_initialized or self._mag is None:
+            return
+        lvl = ctypes.c_float(1.0)
+        ox = ctypes.c_int(0)
+        oy = ctypes.c_int(0)
+        if self._mag.MagGetFullscreenTransform(ctypes.byref(lvl), ctypes.byref(ox), ctypes.byref(oy)):
+            self._actual_level = round(float(lvl.value), 3)
+            self._actual_offset = (int(ox.value), int(oy.value))
+
+    def _apply_transform_on_worker(self, level: float, force: bool = False) -> bool:
+        if not self._init_win_apis():
+            return False
+
+        if level <= 1.0:
+            if force or self._actual_level > 1.01 or self._last_offset != (0, 0):
+                ctypes.set_last_error(0)
+                ok = bool(self._mag.MagSetFullscreenTransform(ctypes.c_float(1.0), 0, 0))
+                if not ok:
+                    self._last_error = ctypes.get_last_error()
+                    return False
+                self._mag.MagShowSystemCursor(True)
+                self._last_offset = (0, 0)
+                self._last_cursor = None
+                self._read_actual_transform()
+            return True
+
+        ox, oy, cur = self._compute_transform(level)
+        if not force and cur == self._last_cursor and (ox, oy) == self._last_offset:
+            return True
+
+        if force:
+            # 避免系统内置 Magnify.exe 与原生 DWM 全屏放大冲突
+            self._close_system_magnify_window()
+
+        ctypes.set_last_error(0)
+        ok = bool(self._mag.MagSetFullscreenTransform(ctypes.c_float(level), ctypes.c_int(ox), ctypes.c_int(oy)))
+        if not ok:
+            self._last_error = ctypes.get_last_error()
+            return False
+
+        self._mag.MagShowSystemCursor(True)
+        self._last_offset = (ox, oy)
+        self._last_cursor = cur
+        if force:
+            self._read_actual_transform()
+        return True
+
+    def _worker_loop(self) -> None:
+        last_applied_level = 1.0
+        while not self._stop_event.is_set():
+            with self._lock:
+                target = self._target_level
+                force = self._force_apply
+                seq = self._pending_seq
+                engine = self._engine
+                self._force_apply = False
+
+            if engine == "mag_api":
+                if target > 1.0 or force or last_applied_level > 1.0:
+                    ok = self._apply_transform_on_worker(target, force=force or (target != last_applied_level))
+                    if ok:
+                        last_applied_level = target
+                    else:
+                        with self._lock:
+                            self._engine = "fallback"
+                        self._emit_log(
+                            f"原生放大镜接口返回失败（错误码 {self._last_error}），已切换热键兜底模式"
+                        )
+                        self._run_fallback_for_transition(last_applied_level, target)
+                        last_applied_level = target
+                elif force:
+                    self._read_actual_transform()
+            elif force and target <= 1.0:
+                self._close_system_magnify_window()
+
+            with self._done_cond:
+                if seq > self._done_seq:
+                    self._done_seq = seq
+                self._done_cond.notify_all()
+
+            with self._lock:
+                active_follow = (not self._stop_event.is_set()) and (self._engine == "mag_api") and (self._target_level > 1.0)
+
+            if active_follow:
+                self._wake_event.wait(0.016)
+            else:
+                self._wake_event.wait()
+            self._wake_event.clear()
+
+        # 退出工作线程前务必复位屏幕至 1.0x 并反初始化
+        if self._mag_initialized and self._mag is not None:
+            try:
+                self._mag.MagSetFullscreenTransform(ctypes.c_float(1.0), 0, 0)
+                self._mag.MagShowSystemCursor(True)
+                self._mag.MagUninitialize()
+            except Exception:
+                pass
+            self._mag_initialized = False
+
+    def _run_fallback_for_transition(self, old_level: float, new_level: float) -> None:
+        if self._fallback_send_win is None:
+            return
+        if new_level <= 1.0:
+            self._fallback_send_win(VK_ESCAPE)
+            time.sleep(0.1)
+            self._close_system_magnify_window()
+        elif new_level > old_level:
+            self._fallback_launch_or_step(VK_OEM_PLUS, is_initial=(old_level <= 1.0))
+        else:
+            self._fallback_send_win(VK_OEM_MINUS)
+
+    def _fallback_launch_or_step(self, vk: int, is_initial: bool = False) -> None:
+        if self._fallback_send_win is not None:
+            self._fallback_send_win(vk)
+        if is_initial and self._user32 is not None:
+            time.sleep(0.25)
+            if not self._user32.FindWindowW("MagUIClass", None):
+                try:
+                    ctypes.windll.shell32.ShellExecuteW(None, "open", "magnify.exe", None, None, 1)
+                except Exception:
+                    pass
+
+    def _dispatch_and_wait(self, timeout: float = 0.6) -> dict:
+        if self.dry_run:
+            self._actual_level = self._target_level
+            return self.get_snapshot()
+
+        with self._lock:
+            self._pending_seq += 1
+            target_seq = self._pending_seq
+            self._force_apply = True
+            self._wake_event.set()
+
+        deadline = time.monotonic() + timeout
+        with self._done_cond:
+            while self._done_seq < target_seq:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._done_cond.wait(timeout=remaining)
+
+        return self.get_snapshot()
+
+    def zoom_in(self) -> dict:
+        with self._lock:
+            old_level = self._target_level
+            if self._level_index < len(ZOOM_LEVELS) - 1:
+                self._level_index += 1
+            self._target_level = ZOOM_LEVELS[self._level_index]
+            new_level = self._target_level
+            engine = self._engine
+
+        if engine == "fallback":
+            self._fallback_launch_or_step(VK_OEM_PLUS, is_initial=(old_level <= 1.0))
+            return self.get_snapshot()
+
+        snap = self._dispatch_and_wait()
+        if snap["engine"] == "fallback" and engine != "fallback":
+            # 工作线程已在首次失败时自动完成兜底动作
+            return snap
+        return snap
+
+    def zoom_out(self) -> dict:
+        with self._lock:
+            if self._level_index > 0:
+                self._level_index -= 1
+            self._target_level = ZOOM_LEVELS[self._level_index]
+            new_level = self._target_level
+            engine = self._engine
+
+        if engine == "fallback":
+            if self._fallback_send_win is not None:
+                self._fallback_send_win(VK_OEM_MINUS if new_level > 1.0 else VK_ESCAPE)
+            return self.get_snapshot()
+
+        return self._dispatch_and_wait()
+
+    def zoom_close(self) -> dict:
+        with self._lock:
+            self._level_index = 0
+            self._target_level = ZOOM_LEVELS[0]
+            self._last_cursor = None
+            engine = self._engine
+
+        if engine == "fallback":
+            if self._fallback_send_win is not None:
+                self._fallback_send_win(VK_ESCAPE)
+            self._close_system_magnify_window()
+            return self.get_snapshot()
+
+        return self._dispatch_and_wait()
+
+    def get_snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "level": self._target_level,
+                "actual_level": self._actual_level,
+                "offset": list(self._actual_offset),
+                "engine": self._engine,
+                "last_error": self._last_error,
+            }
+
+    def get_status(self) -> dict:
+        if self.dry_run:
+            return self.get_snapshot()
+        return self._dispatch_and_wait(timeout=0.5)
+
+    def shutdown(self) -> None:
+        if self.dry_run:
+            return
+        with self._lock:
+            self._level_index = 0
+            self._target_level = ZOOM_LEVELS[0]
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+
+
 class WindowsMouseController:
     """直接调用 Windows user32.dll 的 SendInput 实现高精度低延迟鼠标控制。"""
 
@@ -126,6 +503,7 @@ class WindowsMouseController:
         self.last_send_error = 0
         self._on_send_error = None
         self._user32 = None
+        self._info_log_cb = None
 
         if not self.dry_run:
             self._user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -135,6 +513,12 @@ class WindowsMouseController:
                 ctypes.c_int,
             )
             self._user32.SendInput.restype = ctypes.c_uint
+
+        self.magnifier = WindowsMagnifierController(
+            dry_run=self.dry_run,
+            fallback_send_win=self._send_win_shortcut,
+            log_cb=lambda msg: self._info_log_cb(msg) if self._info_log_cb else None,
+        )
 
     @staticmethod
     def _make_mouse_input(dx: int = 0, dy: int = 0, mouse_data: int = 0, flags: int = 0) -> INPUT:
@@ -163,11 +547,15 @@ class WindowsMouseController:
                 self._on_send_error(sent, count, err)
         return sent
 
-    @staticmethod
-    def _make_key_input(virtual_key: int, flags: int = 0) -> INPUT:
+    def _make_key_input(self, virtual_key: int, flags: int = 0) -> INPUT:
         inp = INPUT()
         inp.type = INPUT_KEYBOARD
         inp.ki.wVk = virtual_key
+        if not self.dry_run and self._user32 is not None:
+            try:
+                inp.ki.wScan = self._user32.MapVirtualKeyW(virtual_key, 0) & 0xFFFF
+            except Exception:
+                inp.ki.wScan = 0
         inp.ki.dwFlags = flags
         return inp
 
@@ -196,50 +584,39 @@ class WindowsMouseController:
                 self._send_inputs(key_up)
 
     def _send_win_shortcut(self, virtual_key: int) -> None:
-        """发送 Win + 组合键（用于控制 Windows 原生系统放大镜），内置防卡键释放。"""
+        """分步带扫描码发送 Win + 组合键（兜底控制 Windows 系统放大镜），内置防卡键释放。"""
         win_down = self._make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY)
         win_up = self._make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)
         key_down = self._make_key_input(virtual_key, 0)
         key_up = self._make_key_input(virtual_key, KEYEVENTF_KEYUP)
         with self._state_lock:
-            sent = self._send_inputs(win_down, key_down, key_up, win_up)
-            if sent == 2:
-                self._send_inputs(key_up, win_up)
-            elif sent in (1, 3):
+            try:
+                self._send_inputs(win_down)
+                time.sleep(0.025)
+                self._send_inputs(key_down)
+                time.sleep(0.025)
+                self._send_inputs(key_up)
+                time.sleep(0.025)
+            finally:
                 self._send_inputs(win_up)
 
-    def _is_magnifier_running(self) -> bool:
-        if self.dry_run or self._user32 is None:
-            return False
-        try:
-            self._user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
-            self._user32.FindWindowW.restype = ctypes.c_void_p
-            return bool(self._user32.FindWindowW("MagUIClass", None))
-        except Exception:
-            return False
+    def zoom_in(self) -> dict:
+        """开启全屏放大镜或继续放大一档。"""
+        return self.magnifier.zoom_in()
 
-    def zoom_in(self) -> None:
-        """开启 Windows 放大镜或继续放大一档（Win + +）。"""
-        was_running = self._is_magnifier_running()
-        self._send_win_shortcut(VK_OEM_PLUS)
-        if not self.dry_run and not was_running:
-            # 兜底检查：若快捷键首次未能拉起系统放大镜，直接通过 Shell 启动 magnify.exe
-            def _fallback_launch():
-                time.sleep(0.25)
-                if not self._is_magnifier_running():
-                    try:
-                        ctypes.windll.shell32.ShellExecuteW(None, "open", "magnify.exe", None, None, 1)
-                    except Exception:
-                        pass
-            threading.Thread(target=_fallback_launch, name="Magnify-Fallback", daemon=True).start()
+    def zoom_out(self) -> dict:
+        """缩小放大镜倍率。"""
+        return self.magnifier.zoom_out()
 
-    def zoom_out(self) -> None:
-        """缩小 Windows 放大镜倍率（Win + -）。"""
-        self._send_win_shortcut(VK_OEM_MINUS)
+    def zoom_close(self) -> dict:
+        """关闭放大镜并恢复 100% 原始画面。"""
+        return self.magnifier.zoom_close()
 
-    def zoom_close(self) -> None:
-        """关闭 Windows 放大镜恢复 100% 原大小（Win + Esc）。"""
-        self._send_win_shortcut(VK_ESCAPE)
+    def get_zoom_status(self) -> dict:
+        return self.magnifier.get_status()
+
+    def shutdown(self) -> None:
+        self.magnifier.shutdown()
 
     def move(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
@@ -830,6 +1207,7 @@ class WifiMouseServer:
         self.active_tcp_conn = None
         self.status_log = queue.Queue(maxsize=200)
         self.mouse._on_send_error = self._handle_send_error
+        self.mouse._info_log_cb = self._log
 
     def _handle_send_error(self, sent: int, expected: int, err: int) -> None:
         now = time.time()
@@ -921,6 +1299,7 @@ class WifiMouseServer:
         if self.ble is not None:
             self.ble.stop()
         self.mouse.release_all_buttons()
+        self.mouse.shutdown()
 
         with self._lock:
             if self.active_tcp_conn is not None:
@@ -1271,13 +1650,28 @@ class WifiMouseServer:
             self.mouse.backspace()
         elif cmd == "zoom_in":
             self.tcp_click_count += 1
-            self.mouse.zoom_in()
+            snap = self.mouse.zoom_in()
+            engine_label = "原生 DWM 引擎" if snap.get("engine") == "mag_api" else "热键兜底模式"
+            self._log(f"放大镜：放大至 {snap.get('level', 1.0):.1f}x（{engine_label}）")
         elif cmd == "zoom_out":
             self.tcp_click_count += 1
-            self.mouse.zoom_out()
+            snap = self.mouse.zoom_out()
+            if snap.get("level", 1.0) <= 1.0:
+                self._log("放大镜：已恢复 1.0x 正常比例")
+            else:
+                self._log(f"放大镜：缩小至 {snap.get('level', 1.0):.1f}x")
         elif cmd == "zoom_close":
             self.tcp_click_count += 1
             self.mouse.zoom_close()
+            self._log("放大镜：已关闭并恢复 1.0x")
+        elif cmd == "zoom_status":
+            if conn is not None:
+                snap = self.mouse.get_zoom_status()
+                resp = {"cmd": "zoom_status", **snap}
+                try:
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
         elif cmd == "hello":
@@ -2541,6 +2935,8 @@ class DarkStatusWindow:
 
 
 def main() -> int:
+    enable_windows_dpi_awareness()
+
     parser = argparse.ArgumentParser(description="WifiTouchMouse Windows 局域网无线触控板接收端")
     parser.add_argument("--headless", action="store_true", help="无界面后台模式运行")
     parser.add_argument("--minimized", action="store_true", help="启动时直接最小化到系统托盘")
