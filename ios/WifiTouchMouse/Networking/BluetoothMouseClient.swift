@@ -11,6 +11,8 @@ final class BluetoothMouseClient: ObservableObject {
 
     private static let lastPeripheralIDKey = "WifiTouchMouse.lastBLEPeripheralID"
     private static let lastPeripheralNameKey = "WifiTouchMouse.lastBLEPeripheralName"
+    private static let textPacket: UInt8 = 0x80
+    private static let zoomStatusPacket: UInt8 = 0x81
 
     @Published private(set) var connectionState: ConnectionState = .disconnected
     @Published private(set) var discoveredHosts: [DiscoveredBluetoothHost] = []
@@ -21,6 +23,8 @@ final class BluetoothMouseClient: ObservableObject {
     @Published private(set) var isDragLocked: Bool = false
     @Published private(set) var isLeftButtonHeld: Bool = false
     @Published private(set) var isRightButtonHeld: Bool = false
+    @Published private(set) var supportsKeyboardCommands = false
+    @Published private(set) var isMagnifierActive = false
 
     private var centralManager: CBCentralManager?
     private var delegateProxy: DelegateProxy?
@@ -29,6 +33,8 @@ final class BluetoothMouseClient: ObservableObject {
     private var moveCharacteristic: CBCharacteristic?
     private var cmdCharacteristic: CBCharacteristic?
     private var infoCharacteristic: CBCharacteristic?
+    private var receiverSupportsKeyboard = false
+    private let textSubmission = RemoteTextSubmission()
 
     private var userInitiatedDisconnect = false
     private var pendingAutoScan = false
@@ -288,6 +294,50 @@ final class BluetoothMouseClient: ObservableObject {
         sendBLECommand("paste")
     }
 
+    func sendUndo() {
+        guard connectionState.isConnected, supportsKeyboardCommands else { return }
+        sendBLECommand("undo")
+    }
+
+    func sendText(_ text: String) async -> RemoteTextResult {
+        let bytes = Array(text.utf8)
+        guard connectionState.isConnected, supportsKeyboardCommands,
+              !bytes.isEmpty, bytes.count <= RemoteTextSubmission.maximumBytes,
+              let peripheral = activePeripheral, peripheral.state == .connected,
+              let command = cmdCharacteristic, command.properties.contains(.write)
+        else { return .rejected }
+
+        // 标记、四字节请求 ID、两字节序号和结束标记，共八字节。
+        // 以单个 ATT 写入包的上限分段，仍使用带确认的写入。
+        let writeLimit = min(
+            peripheral.maximumWriteValueLength(for: .withResponse),
+            peripheral.maximumWriteValueLength(for: .withoutResponse),
+            512
+        )
+        let payloadSize = writeLimit - 8
+        guard payloadSize > 0 else { return .rejected }
+
+        return await textSubmission.send(timeout: 40_000_000_000) { id in
+            let idBytes = withUnsafeBytes(of: id.bigEndian) { Array($0) }
+            for (index, start) in stride(from: 0, to: bytes.count, by: payloadSize).enumerated() {
+                let end = min(start + payloadSize, bytes.count)
+                let sequence = withUnsafeBytes(of: UInt16(index).bigEndian) { Array($0) }
+                var packet = Data([Self.textPacket])
+                packet.append(contentsOf: idBytes)
+                packet.append(contentsOf: sequence)
+                packet.append(end == bytes.count ? 1 : 0)
+                packet.append(contentsOf: bytes[start..<end])
+                peripheral.writeValue(packet, for: command, type: .withResponse)
+            }
+        }
+    }
+
+    func refreshMagnifierStatus() {
+        guard connectionState.isConnected, let peripheral = activePeripheral,
+              let info = infoCharacteristic, info.properties.contains(.read) else { return }
+        peripheral.readValue(for: info)
+    }
+
     func sendBackspace() {
         guard connectionState.isConnected else { return }
         sendBLECommand("backspace")
@@ -391,6 +441,10 @@ final class BluetoothMouseClient: ObservableObject {
     }
 
     private func clearActiveConnectionState() {
+        supportsKeyboardCommands = false
+        receiverSupportsKeyboard = false
+        isMagnifierActive = false
+        textSubmission.connectionLost()
         moveCharacteristic = nil
         cmdCharacteristic = nil
         infoCharacteristic = nil
@@ -538,19 +592,41 @@ final class BluetoothMouseClient: ObservableObject {
         }
     }
 
-    fileprivate func handleUpdatedValue(for peripheral: CBPeripheral, characteristic: CBCharacteristic) {
+    fileprivate func handleNotificationState(for peripheral: CBPeripheral, characteristic: CBCharacteristic) {
         guard activePeripheral?.identifier == peripheral.identifier,
-              characteristic.uuid == Self.infoCharUUID,
-              let data = characteristic.value,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let hostname = obj["hostname"] as? String,
-              !hostname.isEmpty else {
+              characteristic === infoCharacteristic else { return }
+        updateKeyboardAvailability()
+    }
+
+    private func updateKeyboardAvailability() {
+        supportsKeyboardCommands = receiverSupportsKeyboard &&
+            infoCharacteristic?.isNotifying == true &&
+            cmdCharacteristic?.properties.contains(.write) == true
+    }
+
+    fileprivate func handleUpdatedValue(for peripheral: CBPeripheral, characteristic: CBCharacteristic, data: Data) {
+        guard activePeripheral?.identifier == peripheral.identifier, characteristic === infoCharacteristic else { return }
+        if data.first == Self.textPacket, data.count == 6 {
+            let id = data.dropFirst().prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            let result: RemoteTextResult = data.last == 1 ? .sent : .rejected
+            textSubmission.finish(id: id, result: result)
             return
         }
-        connectedHostName = hostname
-        UserDefaults.standard.set(hostname, forKey: Self.lastPeripheralNameKey)
-        if case .connected = connectionState {
-            connectionState = .connected(host: "蓝牙", displayName: hostname)
+        if data.first == Self.zoomStatusPacket, data.count == 2 {
+            isMagnifierActive = data.last == 1
+            return
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        receiverSupportsKeyboard = obj["keyboard_input"] as? Bool == true
+        updateKeyboardAvailability()
+        isMagnifierActive = obj["zoom_active"] as? Bool == true
+        if let hostname = obj["hostname"] as? String, !hostname.isEmpty {
+            connectedHostName = hostname
+            UserDefaults.standard.set(hostname, forKey: Self.lastPeripheralNameKey)
+            if case .connected = connectionState {
+                connectionState = .connected(host: "蓝牙", displayName: hostname)
+            }
         }
     }
 
@@ -619,9 +695,15 @@ final class BluetoothMouseClient: ObservableObject {
         }
 
         func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-            guard error == nil else { return }
+            guard error == nil, let data = characteristic.value else { return }
             Task { @MainActor [weak owner] in
-                owner?.handleUpdatedValue(for: peripheral, characteristic: characteristic)
+                owner?.handleUpdatedValue(for: peripheral, characteristic: characteristic, data: data)
+            }
+        }
+
+        func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+            Task { @MainActor [weak owner] in
+                owner?.handleNotificationState(for: peripheral, characteristic: characteristic)
             }
         }
 

@@ -26,6 +26,8 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
+from typing import Optional
 
 # 端口与 BLE UUID 常量
 UDP_MOVE_PORT = 50000
@@ -44,6 +46,9 @@ APP_VERSION = "1.6.0"
 ZOOM_LEVELS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
 MONITOR_DEFAULTTONEAREST = 2
 WM_CLOSE = 0x0010
+REMOTE_TEXT_MAX_BYTES = 4096
+BLE_TEXT_PACKET = 0x80
+BLE_ZOOM_STATUS_PACKET = 0x81
 
 # ============================================================================
 # Windows 原生 SendInput 鼠标模拟（user32.dll）
@@ -53,11 +58,13 @@ INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
 VK_CONTROL = 0x11
 VK_ESCAPE = 0x1B
 VK_C = 0x43
 VK_V = 0x56
+VK_Z = 0x5A
 VK_LWIN = 0x5B
 VK_OEM_PLUS = 0xBB
 VK_OEM_MINUS = 0xBD
@@ -475,9 +482,14 @@ class WindowsMagnifierController:
             }
 
     def get_status(self) -> dict:
-        if self.dry_run:
-            return self.get_snapshot()
-        return self._dispatch_and_wait(timeout=0.5)
+        snap = self.get_snapshot()
+        if snap["engine"] == "fallback":
+            active = snap["level"] > 1.0 and bool(
+                self._user32 and self._user32.FindWindowW("MagUIClass", None)
+            )
+        else:
+            active = snap["actual_level"] > 1.01
+        return {**snap, "active": active}
 
     def shutdown(self) -> None:
         if self.dry_run:
@@ -586,6 +598,36 @@ class WindowsMouseController:
 
     def paste(self) -> None:
         self._send_control_shortcut(VK_V)
+
+    def undo(self) -> None:
+        self._send_control_shortcut(VK_Z)
+
+    def send_text(self, text: str) -> bool:
+        if not isinstance(text, str) or not text or "\0" in text:
+            return False
+        try:
+            if len(text.encode("utf-8")) > REMOTE_TEXT_MAX_BYTES:
+                return False
+            # Win32 编辑控件以 CR 表示换行，Unicode 输入无需切换输入法或剪贴板。
+            utf16 = text.replace("\r\n", "\r").replace("\n", "\r").encode("utf-16-le")
+        except UnicodeError:
+            return False
+
+        inputs = []
+        for (code_unit,) in struct.iter_unpack("<H", utf16):
+            down = INPUT()
+            down.type = INPUT_KEYBOARD
+            down.ki = KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, 0)
+            up = INPUT()
+            up.type = INPUT_KEYBOARD
+            up.ki = KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
+            inputs.extend((down, up))
+
+        with self._state_lock:
+            sent = self._send_inputs(*inputs)
+            if sent % 2:
+                self._send_inputs(inputs[sent])
+            return sent == len(inputs)
 
     def backspace(self) -> None:
         key_up = self._make_key_input(VK_BACK, KEYEVENTF_KEYUP)
@@ -1093,12 +1135,20 @@ class BleMouseService:
                 if req is None:
                     return
                 raw = self._read_ibuffer(req.value)
+                reply = None
                 if raw:
-                    text = raw.decode("utf-8", errors="ignore").strip()
-                    if text:
-                        self.server.handle_ble_command(text)
+                    if raw[0] == BLE_TEXT_PACKET:
+                        reply = self.server.handle_ble_text_packet(raw)
+                    else:
+                        text = raw.decode("utf-8", errors="ignore").strip()
+                        if text:
+                            reply = self.server.handle_ble_command(text)
                 if req.option == GattWriteOption.WRITE_WITH_RESPONSE:
                     req.respond()
+                if reply is not None and self._info_char is not None:
+                    writer = DataWriter()
+                    writer.write_bytes(reply)
+                    await self._info_char.notify_value_async(writer.detach_buffer())
             except Exception:
                 pass
             finally:
@@ -1117,6 +1167,8 @@ class BleMouseService:
                         "service": SERVICE_NAME,
                         "hostname": self.server.hostname,
                         "version": APP_VERSION,
+                        "keyboard_input": True,
+                        "zoom_active": self.server.mouse.get_zoom_status()["active"],
                     },
                     ensure_ascii=False,
                 ).encode("utf-8")
@@ -1239,6 +1291,8 @@ class WifiMouseServer:
         self.tcp_click_count = 0
         self._last_send_err_log_ts = 0.0
         self.active_tcp_conn = None
+        self._ble_text_transfers = {}
+        self._ble_text_finished = deque(maxlen=64)
         self.status_log = queue.Queue(maxsize=200)
         self.mouse._on_send_error = self._handle_send_error
         self.mouse._info_log_cb = self._log
@@ -1503,6 +1557,8 @@ class WifiMouseServer:
                 "cmd": "welcome",
                 "hostname": self.hostname,
                 "version": APP_VERSION,
+                "keyboard_input": True,
+                "zoom_active": self.mouse.get_zoom_status()["active"],
             }
             conn.sendall((json.dumps(welcome, ensure_ascii=False) + "\n").encode("utf-8"))
         except OSError:
@@ -1565,6 +1621,7 @@ class WifiMouseServer:
         was_connected = False
         dev = None
         with self._lock:
+            self._ble_text_transfers.clear()
             if self.ble_connected:
                 was_connected = True
                 dev = self.ble_device_name or "iPhone"
@@ -1621,14 +1678,54 @@ class WifiMouseServer:
         except Exception:
             pass
 
-    def handle_ble_command(self, line: str) -> None:
+    def handle_ble_text_packet(self, packet: bytes) -> Optional[bytes]:
+        if not 9 <= len(packet) <= 512:
+            return None
+
+        # 与 iOS 的文本写入格式一致：标记、请求 ID、序号、结束标记、原始 UTF-8 字节。
+        request_id = packet[1:5]
+        sequence = int.from_bytes(packet[5:7], "big")
+        final = packet[7] == 1
+        payload = packet[8:]
+        reply_prefix = bytes((BLE_TEXT_PACKET,)) + request_id
+
+        with self._lock:
+            if request_id in self._ble_text_finished:
+                return None
+            now = time.monotonic()
+            if sequence == 0:
+                self._ble_text_transfers = {
+                    key: transfer for key, transfer in self._ble_text_transfers.items()
+                    if transfer[0] > now
+                }
+                if len(self._ble_text_transfers) < 8:
+                    self._ble_text_transfers.setdefault(request_id, (now + 60, 0, bytearray()))
+            transfer = self._ble_text_transfers.pop(request_id, None)
+            if transfer is None or transfer[0] <= now or sequence != transfer[1]:
+                return reply_prefix + b"\0" if final else None
+            deadline, _, received = transfer
+            if packet[7] > 1 or len(received) + len(payload) > REMOTE_TEXT_MAX_BYTES:
+                return reply_prefix + b"\0"
+            received.extend(payload)
+            if not final:
+                self._ble_text_transfers[request_id] = (deadline, sequence + 1, received)
+                return None
+            self._ble_text_finished.append(request_id)
+
+        try:
+            text = received.decode("utf-8")
+        except UnicodeError:
+            return reply_prefix + b"\0"
+        return reply_prefix + bytes((self.mouse.send_text(text),))
+
+    def handle_ble_command(self, line: str) -> Optional[bytes]:
         """处理 BLE 可靠控制通道发来的点击、快捷键、握手与断开指令。"""
-        self._dispatch_control_command(line, conn=None, is_ble=True)
+        return self._dispatch_control_command(line, is_ble=True)
 
     def _process_tcp_command(self, conn: socket.socket, line: str) -> None:
         self._dispatch_control_command(line, conn=conn, is_ble=False)
 
-    def _dispatch_control_command(self, line: str, conn=None, is_ble: bool = False) -> None:
+    def _dispatch_control_command(self, line: str, conn=None, is_ble: bool = False) -> Optional[bytes]:
         try:
             if line[0] == "{":
                 msg = json.loads(line)
@@ -1679,6 +1776,14 @@ class WifiMouseServer:
         elif cmd == "paste":
             self.tcp_click_count += 1
             self.mouse.paste()
+        elif cmd == "undo":
+            self.tcp_click_count += 1
+            self.mouse.undo()
+        elif cmd == "input_text" and conn is not None:
+            request_id = msg.get("id")
+            if isinstance(request_id, str) and 1 <= len(request_id) <= 10 and request_id.isascii() and request_id.isdigit():
+                ok = self.mouse.send_text(msg.get("text"))
+                self._send_tcp_reply(conn, {"cmd": "input_text_result", "id": request_id, "ok": ok})
         elif cmd == "backspace":
             self.tcp_click_count += 1
             self.mouse.backspace()
@@ -1708,10 +1813,7 @@ class WifiMouseServer:
             if conn is not None:
                 snap = self.mouse.get_zoom_status()
                 resp = {"cmd": "zoom_status", **snap}
-                try:
-                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
-                except OSError:
-                    pass
+                self._send_tcp_reply(conn, resp)
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
         elif cmd == "hello":
@@ -1733,6 +1835,17 @@ class WifiMouseServer:
                     conn.sendall(b'{"cmd":"pong"}\n')
                 except OSError:
                     pass
+
+        if is_ble and cmd in ("zoom_in", "zoom_out", "zoom_close"):
+            return bytes((BLE_ZOOM_STATUS_PACKET, self.mouse.get_zoom_status()["active"]))
+        return None
+
+    @staticmethod
+    def _send_tcp_reply(conn: socket.socket, response: dict) -> None:
+        try:
+            conn.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+        except OSError:
+            pass
 
     def get_snapshot(self) -> dict:
         with self._lock:

@@ -16,9 +16,11 @@ struct ContentView: View {
 
     @State private var showManualIPSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
+    @State private var showDevicesSheet = false
+    @State private var showKeyboardSheet = false
     @State private var manualIPInput: String = ""
+    @State private var keyboardDraft = ""
     @State private var touchGlowNormalized: CGPoint? = nil
-    @State private var isMagnifierActive: Bool = false
     @State private var suppressNextDisconnectWarning: Bool = false
     @State private var releasedDragOnLeftPress: Bool = false
 
@@ -49,6 +51,14 @@ struct ContentView: View {
 
     private var activeIsConnected: Bool {
         activeConnectionState.isConnected
+    }
+
+    private var isMagnifierActive: Bool {
+        activeIsConnected && (transportMode == .wifi ? client.isMagnifierActive : bleClient.isMagnifierActive)
+    }
+
+    private var supportsKeyboardCommands: Bool {
+        activeIsConnected && (transportMode == .wifi ? client.supportsKeyboardCommands : bleClient.supportsKeyboardCommands)
     }
 
     private var activeIsDragLocked: Bool {
@@ -111,7 +121,8 @@ struct ContentView: View {
             bottomControlDeck
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.top, 8)
+        .safeAreaPadding(.bottom, 8)
         .frame(maxWidth: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
@@ -128,6 +139,17 @@ struct ContentView: View {
         .sheet(isPresented: $showSettingsSheet) {
             settingsSheet
         }
+        .sheet(isPresented: $showDevicesSheet) {
+            devicesSheet
+        }
+        .sheet(isPresented: $showKeyboardSheet) {
+            RemoteKeyboardSheet(
+                draft: $keyboardDraft,
+                isConnected: activeIsConnected,
+                canSend: supportsKeyboardCommands,
+                send: sendText
+            )
+        }
         .onAppear {
             manualIPInput = client.lastSavedIP
             UIApplication.shared.isIdleTimerDisabled = true
@@ -140,6 +162,11 @@ struct ContentView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
                 HapticManager.shared.prepareAll()
                 activateCurrentTransport()
+                if transportMode == .wifi {
+                    client.refreshMagnifierStatus()
+                } else {
+                    bleClient.refreshMagnifierStatus()
+                }
             case .inactive, .background:
                 UIApplication.shared.isIdleTimerDisabled = false
                 touchGlowNormalized = nil
@@ -167,10 +194,6 @@ struct ContentView: View {
                 } else {
                     HapticManager.shared.notifyDisconnected()
                 }
-            }
-
-            if !newState.isConnected {
-                isMagnifierActive = false
             }
         }
     }
@@ -219,245 +242,193 @@ struct ContentView: View {
     // MARK: - 顶部连接与参数卡片（iOS 26 原生液态玻璃容器 / 兼容降级）
 
     private var topStatusBar: some View {
-        VStack(spacing: 10) {
-            // 第一行：连接状态 + 刷新/IP连接/断开/设置 液态玻璃快捷按钮
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusIndicatorColor)
-                        .frame(width: 9, height: 9)
-                        .shadow(color: statusIndicatorColor.opacity(isDark ? 0.75 : 0.40), radius: 4)
+        HStack(spacing: 6) {
+            Circle()
+                .fill(statusIndicatorColor)
+                .frame(width: 8, height: 8)
+                .shadow(color: statusIndicatorColor.opacity(isDark ? 0.65 : 0.35), radius: 4)
+                .accessibilityHidden(true)
 
-                    Text(activeConnectionState.statusLabel)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+            if case let .connected(host, displayName) = activeConnectionState {
+                let ip = transportMode == .wifi ? host : ""
+                let name = displayName.isEmpty || displayName == ip ? "Windows PC" : displayName
 
-                Spacer(minLength: 4)
-
-                AdaptiveGlassContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        if transportMode == .wifi {
-                            Button {
-                                HapticManager.shared.actionTap()
-                                discovery.startScan()
-                            } label: {
-                                Image(systemName: discovery.isScanning ? "antenna.radiowaves.left.and.right" : "arrow.clockwise")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(discovery.isScanning ? AnyShapeStyle(accentCyan) : AnyShapeStyle(.primary))
-                                    .frame(width: 18, height: 18)
-                            }
-                            .adaptiveGlassButton(prominent: false, isCircle: true, isDark: isDark)
-                            .accessibilityLabel("重新扫描局域网电脑")
-
-                            Button {
-                                HapticManager.shared.actionTap()
-                                manualIPInput = client.connectedHostIP.isEmpty ? client.lastSavedIP : client.connectedHostIP
-                                showManualIPSheet = true
-                            } label: {
-                                Label("IP 连接", systemImage: "network")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                            }
-                            .adaptiveGlassButton(prominent: true, tint: prominentCyanTint, isCircle: false, isDark: isDark)
-                        } else {
-                            Button {
-                                HapticManager.shared.actionTap()
-                                if bleClient.isScanning {
-                                    bleClient.stopScan()
-                                } else {
-                                    bleClient.startScan()
-                                }
-                            } label: {
-                                Image(systemName: bleClient.isScanning ? "dot.radiowaves.left.and.right" : "arrow.clockwise")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(bleClient.isScanning ? AnyShapeStyle(accentCyan) : AnyShapeStyle(.primary))
-                                    .frame(width: 18, height: 18)
-                            }
-                            .adaptiveGlassButton(prominent: false, isCircle: true, isDark: isDark)
-                            .accessibilityLabel("扫描蓝牙电脑")
-
-                            if bleClient.connectionState.isConnected {
-                                Button {
-                                    HapticManager.shared.actionTap()
-                                    suppressNextDisconnectWarning = true
-                                    bleClient.disconnect(userInitiated: true)
-                                } label: {
-                                    Text("断开")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .contentShape(Capsule())
-                                        .adaptiveGlass(
-                                            .regular,
-                                            tint: Color.red.opacity(isDark ? 0.72 : 0.86),
-                                            interactive: true,
-                                            in: .capsule,
-                                            isDark: isDark
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("断开蓝牙连接")
-                            }
-                        }
-
-                        Button {
-                            HapticManager.shared.actionTap()
-                            showSettingsSheet = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 18, height: 18)
-                        }
-                        .adaptiveGlassButton(prominent: false, isCircle: true, isDark: isDark)
-                        .accessibilityLabel("设置")
+                ViewThatFits(in: .horizontal) {
+                    connectionIdentity(name: name, ip: ip)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        connectionIdentity(name: name, ip: ip)
+                            .frame(height: 44)
                     }
+                    .defaultScrollAnchor(.leading)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(ip.isEmpty ? "已连接 \(name)" : "已连接 \(name)，IP \(ip)")
+            } else {
+                Text(activeConnectionState.statusLabel)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // 第二行：自动发现到的电脑快捷胶囊列表
-            ScrollView(.horizontal, showsIndicators: false) {
-                AdaptiveGlassContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        if transportMode == .wifi {
-                            if discovery.hosts.isEmpty {
-                                Button {
-                                    HapticManager.shared.actionTap()
-                                    discovery.startScan()
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if discovery.isScanning {
-                                            ProgressView()
-                                                .controlSize(.mini)
-                                                .tint(accentCyan)
-                                        } else {
-                                            Image(systemName: "desktopcomputer")
-                                                .font(.system(size: 11))
-                                        }
-                                        Text(discovery.isScanning ? "正在搜索同一 Wi-Fi 下的电脑..." : "未发现电脑 · 点此重扫或点右上角手动输入 IP")
-                                            .font(.system(size: 11.5))
-                                    }
-                                    .foregroundStyle(.secondary)
-                                }
-                                .adaptiveGlassButton(prominent: false, isCircle: false, isDark: isDark)
-                            } else {
-                                ForEach(discovery.hosts) { host in
-                                    let isSelected = client.connectionState.isConnected && client.connectedHostIP == host.ip
-                                    Button {
-                                        HapticManager.shared.selection()
-                                        client.connect(to: host)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "desktopcomputer")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(isSelected ? .green : accentCyan)
-                                            Text(host.hostname)
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(.primary)
-                                            Text(host.ip)
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .adaptiveGlassButton(
-                                        prominent: false,
-                                        tint: isSelected ? .green : nil,
-                                        isCircle: false,
-                                        isDark: isDark
-                                    )
-                                }
-                            }
-                        } else {
-                            if bleClient.discoveredHosts.isEmpty {
-                                Button {
-                                    HapticManager.shared.actionTap()
-                                    bleClient.startScan()
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if bleClient.isScanning {
-                                            ProgressView()
-                                                .controlSize(.mini)
-                                                .tint(accentCyan)
-                                        } else {
-                                            Image(systemName: "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 11))
-                                        }
-                                        Text(bleClient.bluetoothStatusHint.isEmpty ? "点此扫描附近蓝牙电脑" : bleClient.bluetoothStatusHint)
-                                            .font(.system(size: 11.5))
-                                    }
-                                    .foregroundStyle(.secondary)
-                                }
-                                .adaptiveGlassButton(prominent: false, isCircle: false, isDark: isDark)
-                            } else {
-                                ForEach(bleClient.discoveredHosts) { host in
-                                    let isSelected = bleClient.connectionState.isConnected && bleClient.connectedPeripheralID == host.id
-                                    Button {
-                                        HapticManager.shared.selection()
-                                        bleClient.connect(to: host)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(isSelected ? .green : accentCyan)
-                                            Text(host.name)
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(.primary)
-                                            Text("\(host.rssi)dB")
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .adaptiveGlassButton(
-                                        prominent: false,
-                                        tint: isSelected ? .green : nil,
-                                        isCircle: false,
-                                        isDark: isDark
-                                    )
-                                }
-                            }
+            AdaptiveGlassContainer(spacing: 2) {
+                HStack(spacing: 2) {
+                    let scanning = transportMode == .wifi ? discovery.isScanning : bleClient.isScanning
+                    connectionAction("刷新设备", icon: "arrow.clockwise", tint: scanning ? accentCyan : nil) {
+                        scanForHosts()
+                        showDevicesSheet = true
+                    }
+
+                    if transportMode == .wifi {
+                        connectionAction("IP 连接", icon: "network", caption: "IP", tint: prominentCyanTint) {
+                            manualIPInput = client.connectedHostIP.isEmpty ? client.lastSavedIP : client.connectedHostIP
+                            showManualIPSheet = true
                         }
                     }
-                    .padding(.vertical, 2)
-                }
-            }
 
-            // 第三行：系统原生灵敏度滑块与原生滚轮反转开关
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "cursorarrow.motionlines")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-
-                    Slider(value: $sensitivity, in: 0.5...3.0, step: 0.1)
-                        .tint(accentCyan)
-
-                    Text(String(format: "%.1fx", sensitivity))
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(accentCyan)
-                        .frame(width: 34, alignment: .trailing)
-                }
-
-                Divider()
-                    .frame(height: 18)
-
-                HStack(spacing: 6) {
-                    Text("滚轮反转")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.86))
-                        .fixedSize()
-
-                    Toggle("滚轮反转", isOn: $invertScroll)
-                        .labelsHidden()
-                        .tint(accentCyan)
+                    connectionAction("设置", icon: "gearshape") {
+                        showSettingsSheet = true
+                    }
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .frame(height: 44)
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .padding(.vertical, 3)
         .adaptiveGlass(.regular, in: .roundedRect(20), isDark: isDark)
+    }
+
+    private func connectionIdentity(name: String, ip: String) -> some View {
+        HStack(spacing: 6) {
+            Text(name)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.primary)
+            if !ip.isEmpty {
+                Text(ip)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func connectionAction(
+        _ title: String,
+        icon: String,
+        caption: String? = nil,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            HapticManager.shared.actionTap()
+            action()
+        } label: {
+            VStack(spacing: 1) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                if let caption {
+                    Text(caption)
+                        .font(.system(size: 8, weight: .semibold))
+                }
+            }
+            .foregroundStyle(.primary)
+            .frame(width: 34, height: 34)
+            .adaptiveGlass(.regular, tint: tint, interactive: true, in: .circle, isDark: isDark)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    private var devicesSheet: some View {
+        NavigationStack {
+            List {
+                if transportMode == .wifi {
+                    if discovery.hosts.isEmpty {
+                        discoveryStatus(
+                            discovery.isScanning ? "正在扫描同一 Wi-Fi 下的电脑…" : "未找到电脑，可重新扫描或手动输入 IP。",
+                            scanning: discovery.isScanning
+                        )
+                    }
+                    ForEach(discovery.hosts) { host in
+                        deviceRow(host.hostname, detail: host.ip, selected: activeIsConnected && client.connectedHostIP == host.ip) {
+                            client.connect(to: host)
+                        }
+                    }
+                } else {
+                    if bleClient.discoveredHosts.isEmpty {
+                        discoveryStatus(bleClient.bluetoothStatusHint, scanning: bleClient.isScanning)
+                    }
+                    ForEach(bleClient.discoveredHosts) { host in
+                        deviceRow(host.name, detail: "\(host.rssi) dBm", selected: activeIsConnected && bleClient.connectedPeripheralID == host.id) {
+                            bleClient.connect(to: host)
+                        }
+                    }
+                }
+
+                if activeIsConnected {
+                    Section {
+                        Button("断开当前连接", role: .destructive) {
+                            suppressNextDisconnectWarning = true
+                            if transportMode == .wifi {
+                                client.disconnect(userInitiated: true)
+                            } else {
+                                bleClient.disconnect(userInitiated: true)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("附近电脑")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("刷新", systemImage: "arrow.clockwise", action: scanForHosts)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showDevicesSheet = false }
+                }
+            }
+        }
+    }
+
+    private func discoveryStatus(_ message: String, scanning: Bool) -> some View {
+        HStack(spacing: 10) {
+            if scanning {
+                ProgressView()
+            }
+            Text(message)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func deviceRow(_ name: String, detail: String, selected: Bool, connect: @escaping () -> Void) -> some View {
+        Button {
+            HapticManager.shared.selection()
+            if !selected { connect() }
+            showDevicesSheet = false
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).foregroundStyle(.primary)
+                    Text(detail)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("已连接")
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 中央大面积沉降式触控区
@@ -564,134 +535,67 @@ struct ContentView: View {
     // MARK: - 底部操作按键区（统一包裹在同一 GlassEffectContainer 内，与触控区物理隔离）
 
     private var bottomControlDeck: some View {
-        AdaptiveGlassContainer(spacing: 12) {
-            VStack(spacing: 9) {
-                magnifierButtons.frame(height: 46)
-                shortcutButtons.frame(height: 44)
-                windowButtons.frame(height: 46)
+        VStack(spacing: 8) {
+            AdaptiveGlassContainer(spacing: 10) {
                 bottomPhysicalButtons.frame(height: 56)
+            }
+            AdaptiveGlassContainer(spacing: 10) {
                 scrollButtons.frame(height: 44)
             }
+            shortcutBar
         }
     }
 
-    private var magnifierButtons: some View {
-        let zoomInTint = isDark
-            ? Color.cyan.opacity(0.32)
-            : Color(red: 0.04, green: 0.52, blue: 0.86).opacity(0.18)
-        let zoomInForeground: Color = {
-            if isDark {
-                return activeIsConnected ? .white : Color.white.opacity(0.48)
-            } else {
-                let deepCyan = Color(red: 0.02, green: 0.42, blue: 0.72)
-                return activeIsConnected ? deepCyan : deepCyan.opacity(0.45)
-            }
-        }()
+    private var shortcutBar: some View {
+        ScrollView(.horizontal) {
+            AdaptiveGlassContainer(spacing: 7) {
+                HStack(spacing: 7) {
+                    liquidActionButton("复制", icon: "doc.on.doc", action: sendCopy)
+                        .frame(width: 65)
+                    liquidActionButton("粘贴", icon: "doc.on.clipboard", action: sendPaste)
+                        .frame(width: 65)
+                    liquidActionButton("撤回", icon: "arrow.uturn.backward", action: sendUndo)
+                        .frame(width: 65)
+                        .disabled(!supportsKeyboardCommands)
+                        .accessibilityHint(supportsKeyboardCommands ? "向电脑发送 Ctrl+Z" : "请更新电脑接收端")
+                    liquidActionButton("键盘", icon: "keyboard") { showKeyboardSheet = true }
+                        .frame(width: 65)
+                        .accessibilityHint("打开手机输入法，将文字发送到电脑")
 
-        return HStack(spacing: 10) {
-            liquidActionButton(
-                "放大",
-                icon: "plus.magnifyingglass",
-                glassTint: zoomInTint,
-                foregroundOverride: zoomInForeground,
-                fontSize: 15,
-                haptic: {
-                    if isMagnifierActive {
+                    liquidActionButton("放大", icon: "plus.magnifyingglass", glassTint: isMagnifierActive ? .cyan.opacity(0.32) : nil, haptic: {
+                        if isMagnifierActive { HapticManager.shared.magnifierStep() }
+                        else { HapticManager.shared.magnifierOpened() }
+                    }, action: sendZoomIn)
+                    .frame(width: 65)
+                    .accessibilityLabel("放大电脑屏幕")
+                    .accessibilityValue(isMagnifierActive ? "已开启" : "未开启")
+
+                    liquidActionButton("缩小", icon: "minus.magnifyingglass", haptic: {
                         HapticManager.shared.magnifierStep()
-                    } else {
-                        HapticManager.shared.magnifierOpened()
-                        isMagnifierActive = true
-                    }
-                },
-                action: sendZoomIn
-            )
-            .accessibilityLabel("放大电脑屏幕")
-            .accessibilityHint("开启电脑放大镜或继续放大屏幕画面")
+                    }, action: sendZoomOut)
+                    .frame(width: 65)
+                    .accessibilityLabel("缩小电脑屏幕")
 
-            liquidActionButton(
-                "缩小",
-                icon: "minus.magnifyingglass",
-                fontSize: 15,
-                haptic: { HapticManager.shared.magnifierStep() },
-                action: sendZoomOut
-            )
-            .accessibilityLabel("缩小电脑屏幕")
-            .accessibilityHint("降低电脑放大镜倍率")
+                    liquidActionButton("关放大", icon: "xmark.circle", haptic: {
+                        HapticManager.shared.magnifierClosed()
+                    }, action: sendZoomClose)
+                    .frame(width: 80)
+                    .accessibilityLabel("关闭电脑放大镜")
 
-            liquidActionButton(
-                "关放大",
-                icon: "xmark.circle",
-                fontSize: 15,
-                haptic: {
-                    HapticManager.shared.magnifierClosed()
-                    isMagnifierActive = false
-                },
-                action: sendZoomClose
-            )
-            .accessibilityLabel("关闭电脑放大镜")
-            .accessibilityHint("退出电脑放大镜并恢复正常大小")
-        }
-        .disabled(!activeIsConnected)
-    }
+                    liquidActionButton("开始", icon: "square.grid.2x2", action: sendOpenStartMenu)
+                        .frame(width: 65)
+                        .accessibilityLabel("打开 Windows 开始菜单")
 
-    private var shortcutButtons: some View {
-        let deleteGlassTint = isDark ? Color.red.opacity(0.42) : Color.red.opacity(0.22)
-        let deleteForeground: Color = {
-            if isDark {
-                return activeIsConnected
-                    ? Color(red: 1.0, green: 0.86, blue: 0.88)
-                    : Color(red: 1.0, green: 0.62, blue: 0.66).opacity(0.62)
-            } else {
-                let crimson = Color(red: 0.72, green: 0.10, blue: 0.16)
-                return activeIsConnected ? crimson : crimson.opacity(0.45)
+                    HoldActionButton(title: "删除", icon: "delete.left", isDark: isDark, action: sendBackspace)
+                        .frame(width: 70)
+                    HoldActionButton(title: "关闭窗口", icon: "xmark.square", isDark: isDark, action: sendCloseActiveWindow)
+                        .frame(width: 102)
+                }
+                .frame(height: 44)
+                .padding(.bottom, 4)
             }
-        }()
-
-        return HStack(spacing: 10) {
-            liquidActionButton(
-                "复制",
-                icon: "doc.on.doc",
-                haptic: { HapticManager.shared.actionTap() },
-                action: sendCopy
-            )
-            liquidActionButton(
-                "粘贴",
-                icon: "doc.on.clipboard",
-                haptic: { HapticManager.shared.actionTap() },
-                action: sendPaste
-            )
-            liquidActionButton(
-                "删除",
-                icon: "delete.left",
-                glassTint: deleteGlassTint,
-                foregroundOverride: deleteForeground,
-                repeatable: true,
-                haptic: { HapticManager.shared.actionTap() },
-                action: sendBackspace
-            )
-            .accessibilityHint("删除光标左侧的字符或当前选中的内容")
         }
-        .disabled(!activeIsConnected)
-    }
-
-    private var windowButtons: some View {
-        HStack(spacing: 10) {
-            liquidActionButton(
-                "开始",
-                icon: "square.grid.2x2",
-                action: sendOpenStartMenu
-            )
-            .accessibilityLabel("打开 Windows 开始菜单")
-
-            liquidActionButton(
-                "关闭窗口",
-                icon: "xmark.square",
-                glassTint: Color.red.opacity(isDark ? 0.32 : 0.18),
-                action: sendCloseActiveWindow
-            )
-            .accessibilityHint("只关闭电脑当前窗口，不关机")
-        }
-        .disabled(!activeIsConnected)
+        .disabled(!activeIsConnected || scenePhase != .active)
     }
 
     private var scrollButtons: some View {
@@ -721,7 +625,6 @@ struct ContentView: View {
         _ title: String,
         icon: String,
         glassTint: Color? = nil,
-        foregroundOverride: Color? = nil,
         fontSize: CGFloat = 14,
         repeatable: Bool = false,
         haptic: (@MainActor () -> Void)? = nil,
@@ -745,7 +648,9 @@ struct ContentView: View {
         } label: {
             Label(title, systemImage: icon)
                 .font(.system(size: fontSize, weight: .semibold))
-                .foregroundStyle(foregroundOverride.map { AnyShapeStyle($0) } ?? defaultForeground)
+                .foregroundStyle(defaultForeground)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Capsule())
                 .adaptiveGlass(.regular, tint: glassTint, interactive: true, in: .capsule, isDark: isDark)
@@ -929,25 +834,30 @@ struct ContentView: View {
         .presentationDetents([.height(280)])
     }
 
-    // MARK: - 设置弹窗（触感反馈总开关与三档强度切换）
+    // MARK: - 触控与反馈设置
 
     private var settingsSheet: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Label("触感反馈", systemImage: "iphone.radiowaves.left.and.right")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.primary)
-
-                        Spacer()
-
-                        Text(hapticManager.strength.summary)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(hapticManager.strength == .off ? AnyShapeStyle(.secondary) : AnyShapeStyle(accentCyan))
+            Form {
+                Section("触控") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("光标灵敏度", systemImage: "cursorarrow.motionlines")
+                            Spacer()
+                            Text(String(format: "%.1f×", sensitivity))
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(accentCyan)
+                        }
+                        Slider(value: $sensitivity, in: 0.5...3.0, step: 0.1) {
+                            Text("光标灵敏度")
+                        }
+                        .tint(accentCyan)
                     }
+                    Toggle("滚轮反转", isOn: $invertScroll)
+                        .tint(accentCyan)
+                }
 
-                    // 使用 SwiftUI 原生分段 Picker，保留 iOS 26 滑动放大折射水滴动效
+                Section("触感反馈") {
                     Picker("触感反馈", selection: $hapticManager.strength) {
                         ForEach(HapticStrength.allCases) { item in
                             Text(item.title).tag(item)
@@ -957,50 +867,39 @@ struct ContentView: View {
                     .onChange(of: hapticManager.strength) { _, _ in
                         HapticManager.shared.previewCurrentStrength()
                     }
-
-                    Text("已针对左右键微动按压与回弹、拖拽锁定双脉冲、双指滚动机械棘轮刻度（40ms 节流）、放大镜调节与连接状态分别调校 Taptic Engine 触感。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(16)
-                .adaptiveGlass(.regular, in: .roundedRect(18), isDark: isDark)
-
-                HStack {
-                    Label("外观模式", systemImage: isDark ? "moon.fill" : "sun.max.fill")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Text("自动跟随系统（当前：\(isDark ? "深色 OLED" : "浅色模式")）")
-                        .font(.system(size: 12.5))
+                    Text(hapticManager.strength.summary)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .adaptiveGlass(.regular, in: .roundedRect(16), isDark: isDark)
 
-                Text("无线触控板 v1.8.0 (Build 10) · 支持 Wi-Fi 与低功耗蓝牙双模")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-
-                Spacer()
-            }
-            .padding(20)
-            .navigationTitle("触控与反馈设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") {
-                        showSettingsSheet = false
+                Section {
+                    LabeledContent("外观", value: "跟随系统")
+                    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                       let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+                        LabeledContent("版本", value: "\(version) (\(build))")
                     }
                 }
             }
+            .navigationTitle("触控与反馈设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showSettingsSheet = false }
+                }
+            }
         }
-        .presentationDetents([.height(340)])
+        .presentationDetents([.medium, .large])
     }
 
     // MARK: - 辅助方法与双模指令路由
+
+    private func scanForHosts() {
+        if transportMode == .wifi {
+            discovery.startScan()
+        } else {
+            bleClient.startScan()
+        }
+    }
 
     private func activateCurrentTransport() {
         switch transportMode {
@@ -1070,6 +969,17 @@ struct ContentView: View {
         if transportMode == .wifi { client.sendPaste() } else { bleClient.sendPaste() }
     }
 
+    private func sendUndo() {
+        if transportMode == .wifi { client.sendUndo() } else { bleClient.sendUndo() }
+    }
+
+    private func sendText(_ text: String) async -> RemoteTextResult {
+        if transportMode == .wifi {
+            return await client.sendText(text)
+        }
+        return await bleClient.sendText(text)
+    }
+
     private func sendBackspace() {
         if transportMode == .wifi { client.sendBackspace() } else { bleClient.sendBackspace() }
     }
@@ -1108,6 +1018,259 @@ struct ContentView: View {
             return Color.gray
         case .failed:
             return Color.red
+        }
+    }
+}
+
+@MainActor
+private struct HoldActionButton: View {
+    let title: String
+    let icon: String
+    let isDark: Bool
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @GestureState private var isTracking = false
+    @State private var didStartHold = false
+    @State private var progress: CGFloat = 0
+    @State private var holdTask: Task<Void, Never>?
+    @State private var showConfirmation = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            Label(title, systemImage: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(isDark ? Color.white : Color(red: 0.63, green: 0.08, blue: 0.15))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .adaptiveGlass(.regular, tint: .red.opacity(isDark ? 0.33 : 0.20), in: .capsule, isDark: isDark)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(.white.opacity(0.28))
+                        .frame(width: proxy.size.width * progress)
+                        .allowsHitTesting(false)
+                }
+                .clipShape(Capsule())
+                .contentShape(Capsule())
+                .simultaneousGesture(holdGesture(in: proxy.frame(in: .global)))
+        }
+        .opacity(isEnabled ? 1 : 0.45)
+        .onChange(of: isTracking) { _, tracking in
+            if !tracking { finishTouch() }
+        }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled { finishTouch() }
+        }
+        .onDisappear { finishTouch() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityHint("按住半秒触发，也可打开确认对话框")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            if isEnabled { showConfirmation = true }
+        }
+        .confirmationDialog("确认\(title)？", isPresented: $showConfirmation, titleVisibility: .visible) {
+            Button(title, role: .destructive) {
+                if isEnabled { performAction() }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func holdGesture(in bounds: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($isTracking) { _, tracking, _ in tracking = true }
+            .onChanged { touch in
+                guard isEnabled else { return }
+                guard Capsule().path(in: bounds).contains(touch.location),
+                      abs(touch.translation.width) <= 12, abs(touch.translation.height) <= 12 else {
+                    didStartHold = true
+                    cancelHold()
+                    return
+                }
+                guard !didStartHold else { return }
+
+                didStartHold = true
+                withAnimation(.linear(duration: 0.5)) { progress = 1 }
+                holdTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled else { return }
+                    performAction()
+                }
+            }
+            .onEnded { _ in finishTouch() }
+    }
+
+    private func cancelHold() {
+        holdTask?.cancel()
+        holdTask = nil
+        withAnimation(.none) { progress = 0 }
+    }
+
+    private func finishTouch() {
+        cancelHold()
+        didStartHold = false
+    }
+
+    private func performAction() {
+        HapticManager.shared.actionTap()
+        action()
+    }
+}
+
+@MainActor
+private struct RemoteKeyboardSheet: View {
+    @Binding var draft: String
+    let isConnected: Bool
+    let canSend: Bool
+    let send: @MainActor (String) async -> RemoteTextResult
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var editor = RemoteTextView()
+    @State private var isSending = false
+    @State private var failure: String?
+
+    private var isTooLong: Bool {
+        draft.utf8.count > RemoteTextSubmission.maximumBytes
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                RemoteKeyboardEditor(view: editor, draft: $draft, isEditable: canSend && !isSending)
+                    .frame(minHeight: 88, maxHeight: .infinity)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(alignment: .topLeading) {
+                        if draft.isEmpty {
+                            Text("输入要发送的文字")
+                                .foregroundStyle(.secondary)
+                                .padding(12)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+
+                if isSending {
+                    ProgressView("正在发送…")
+                } else if !isConnected {
+                    Text("连接电脑后即可发送，草稿会保留。")
+                        .foregroundStyle(.secondary)
+                } else if !canSend {
+                    Text("请更新 Windows 接收端以使用键盘输入。")
+                        .foregroundStyle(.secondary)
+                } else if isTooLong {
+                    Text("单次最多发送 4 KB，请缩短文字。")
+                        .foregroundStyle(.red)
+                } else if let failure {
+                    Text(failure)
+                        .foregroundStyle(.red)
+                }
+            }
+            .font(.footnote)
+            .padding(16)
+            .navigationTitle("发送文字")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                        .disabled(isSending)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("发送", action: submit)
+                        .fontWeight(.semibold)
+                        .disabled(!canSend || isSending || draft.isEmpty || isTooLong)
+                }
+            }
+        }
+        .interactiveDismissDisabled(isSending)
+        .onChange(of: canSend) { _, available in
+            if available && !isSending {
+                editor.becomeFirstResponder()
+            }
+        }
+        .onChange(of: draft) { _, _ in failure = nil }
+    }
+
+    private func submit() {
+        guard canSend && !isSending else { return }
+        // 先结束中文输入法的标记文本，再读取编辑框中的完整内容。
+        editor.unmarkText()
+        draft = editor.text ?? ""
+        guard !draft.isEmpty, !isTooLong else { return }
+
+        let text = draft
+        editor.resignFirstResponder()
+        failure = nil
+        isSending = true
+        Task { @MainActor in
+            let result = await send(text)
+            isSending = false
+            switch result {
+            case .sent:
+                draft = ""
+                dismiss()
+            case .rejected:
+                failure = "电脑未能完整输入，草稿已保留。"
+            case .unconfirmed:
+                failure = "未收到电脑确认。请先核对电脑上的文字，再决定是否重发。"
+            }
+        }
+    }
+}
+
+private final class RemoteTextView: UITextView {
+    private var didFocusOnAppear = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, isEditable, !didFocusOnAppear {
+            didFocusOnAppear = becomeFirstResponder()
+        }
+    }
+}
+
+private struct RemoteKeyboardEditor: UIViewRepresentable {
+    let view: RemoteTextView
+    @Binding var draft: String
+    let isEditable: Bool
+
+    func makeUIView(context: Context) -> UITextView {
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
+        view.accessibilityLabel = "要发送的文字"
+        view.autocapitalizationType = .none
+        view.smartQuotesType = .no
+        view.smartDashesType = .no
+        view.isEditable = isEditable
+        view.text = draft
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ textView: UITextView, context: Context) {
+        context.coordinator.draft = $draft
+        if textView.isEditable != isEditable {
+            textView.isEditable = isEditable
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(draft: $draft)
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var draft: Binding<String>
+
+        init(draft: Binding<String>) {
+            self.draft = draft
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            draft.wrappedValue = textView.text ?? ""
         }
     }
 }

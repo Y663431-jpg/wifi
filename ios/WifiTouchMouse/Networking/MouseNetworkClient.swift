@@ -2,6 +2,48 @@ import Foundation
 import Network
 import UIKit
 
+enum RemoteTextResult {
+    case sent
+    case rejected
+    case unconfirmed
+}
+
+@MainActor
+final class RemoteTextSubmission {
+    static let maximumBytes = 4096
+
+    private var pending: (id: UInt32, reply: CheckedContinuation<RemoteTextResult, Never>)?
+    private var timeoutTask: Task<Void, Never>?
+
+    func send(timeout: UInt64, transmit: (UInt32) -> Void) async -> RemoteTextResult {
+        guard pending == nil else { return .rejected }
+        let id = UInt32.random(in: 1...UInt32.max)
+        return await withCheckedContinuation { reply in
+            pending = (id, reply)
+            timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: timeout)
+                guard !Task.isCancelled else { return }
+                self?.finish(id: id, result: .unconfirmed)
+            }
+            transmit(id)
+        }
+    }
+
+    func finish(id: UInt32, result: RemoteTextResult) {
+        guard let request = pending, request.id == id else { return }
+        pending = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        request.reply.resume(returning: result)
+    }
+
+    func connectionLost() {
+        if let id = pending?.id {
+            finish(id: id, result: .unconfirmed)
+        }
+    }
+}
+
 @MainActor
 final class MouseNetworkClient: ObservableObject {
     @Published private(set) var connectionState: ConnectionState = .disconnected
@@ -10,6 +52,8 @@ final class MouseNetworkClient: ObservableObject {
     @Published private(set) var isDragLocked: Bool = false
     @Published private(set) var isLeftButtonHeld: Bool = false
     @Published private(set) var isRightButtonHeld: Bool = false
+    @Published private(set) var supportsKeyboardCommands = false
+    @Published private(set) var isMagnifierActive = false
 
     static let lastIPStorageKey = "WifiTouchMouse.lastHostIP"
     static let lastNameStorageKey = "WifiTouchMouse.lastHostName"
@@ -23,6 +67,7 @@ final class MouseNetworkClient: ObservableObject {
     private var activeUDPPort: UInt16 = 50000
     private var activeTCPPort: UInt16 = 50001
     private var connectionToken = UUID()
+    private let textSubmission = RemoteTextSubmission()
 
     var lastSavedIP: String {
         UserDefaults.standard.string(forKey: Self.lastIPStorageKey) ?? ""
@@ -238,6 +283,22 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("paste")
     }
 
+    func sendUndo() {
+        guard connectionState.isConnected, supportsKeyboardCommands else { return }
+        sendTCPCommand("undo")
+    }
+
+    func sendText(_ text: String) async -> RemoteTextResult {
+        guard connectionState.isConnected, supportsKeyboardCommands,
+              !text.isEmpty, text.utf8.count <= RemoteTextSubmission.maximumBytes else { return .rejected }
+
+        return await textSubmission.send(timeout: 5_000_000_000) { id in
+            sendTCPCommand("input_text", extra: ["id": String(id), "text": text]) { [weak self] in
+                self?.textSubmission.finish(id: id, result: .unconfirmed)
+            }
+        }
+    }
+
     func sendBackspace() {
         guard connectionState.isConnected else { return }
         sendTCPCommand("backspace")
@@ -256,16 +317,24 @@ final class MouseNetworkClient: ObservableObject {
     func sendZoomIn() {
         guard connectionState.isConnected else { return }
         sendTCPCommand("zoom_in")
+        refreshMagnifierStatus()
     }
 
     func sendZoomOut() {
         guard connectionState.isConnected else { return }
         sendTCPCommand("zoom_out")
+        refreshMagnifierStatus()
     }
 
     func sendZoomClose() {
         guard connectionState.isConnected else { return }
         sendTCPCommand("zoom_close")
+        refreshMagnifierStatus()
+    }
+
+    func refreshMagnifierStatus() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("zoom_status")
     }
 
     func toggleDragLock() {
@@ -279,15 +348,29 @@ final class MouseNetworkClient: ObservableObject {
         }
     }
 
-    private func sendTCPCommand(_ cmd: String, extra: [String: String] = [:]) {
-        guard let tcpConn = tcpConnection else { return }
+    private func sendTCPCommand(
+        _ cmd: String,
+        extra: [String: String] = [:],
+        onFailure: (@MainActor () -> Void)? = nil
+    ) {
+        guard let tcpConn = tcpConnection else {
+            onFailure?()
+            return
+        }
         var dict: [String: String] = ["cmd": cmd]
         for (k, v) in extra {
             dict[k] = v
         }
-        guard var data = try? JSONSerialization.data(withJSONObject: dict) else { return }
+        guard var data = try? JSONSerialization.data(withJSONObject: dict) else {
+            onFailure?()
+            return
+        }
         data.append(0x0A) // '\n'
-        tcpConn.send(content: data, completion: .contentProcessed { _ in })
+        tcpConn.send(content: data, completion: .contentProcessed { error in
+            if error != nil, let onFailure {
+                Task { @MainActor in onFailure() }
+            }
+        })
     }
 
     // MARK: - 连接状态与心跳
@@ -299,6 +382,7 @@ final class MouseNetworkClient: ObservableObject {
             sendTCPCommand("hello", extra: ["device": UIDevice.current.name])
             startTCPReceiveLoop(token: connectionToken)
             startHeartbeat(token: connectionToken)
+            refreshMagnifierStatus()
 
         case .waiting(let error):
             connectionState = .connecting(host: ip)
@@ -355,12 +439,26 @@ final class MouseNetworkClient: ObservableObject {
                 continue
             }
 
-            if cmd == "welcome", let hostname = obj["hostname"] as? String, !hostname.isEmpty {
-                connectedHostName = hostname
-                UserDefaults.standard.set(hostname, forKey: Self.lastNameStorageKey)
-                if case .connected(let ip, _) = connectionState {
-                    connectionState = .connected(host: ip, displayName: hostname)
+            switch cmd {
+            case "welcome":
+                supportsKeyboardCommands = obj["keyboard_input"] as? Bool == true
+                isMagnifierActive = obj["zoom_active"] as? Bool == true
+                if let hostname = obj["hostname"] as? String, !hostname.isEmpty {
+                    connectedHostName = hostname
+                    UserDefaults.standard.set(hostname, forKey: Self.lastNameStorageKey)
+                    if case .connected(let ip, _) = connectionState {
+                        connectionState = .connected(host: ip, displayName: hostname)
+                    }
                 }
+            case "zoom_status":
+                isMagnifierActive = (obj["active"] as? Bool)
+                    ?? ((obj["actual_level"] as? Double ?? 1) > 1.01)
+            case "input_text_result":
+                guard let rawID = obj["id"] as? String, let id = UInt32(rawID) else { continue }
+                let result: RemoteTextResult = obj["ok"] as? Bool == true ? .sent : .rejected
+                textSubmission.finish(id: id, result: result)
+            default:
+                break
             }
         }
     }
@@ -386,6 +484,9 @@ final class MouseNetworkClient: ObservableObject {
     }
 
     private func teardownConnections(resetUserFlag: Bool) {
+        supportsKeyboardCommands = false
+        isMagnifierActive = false
+        textSubmission.connectionLost()
         connectionToken = UUID()
         heartbeatTask?.cancel()
         heartbeatTask = nil
