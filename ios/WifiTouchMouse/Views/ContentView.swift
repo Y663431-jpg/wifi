@@ -18,6 +18,7 @@ struct ContentView: View {
     @State private var showSettingsSheet: Bool = false
     @State private var showDevicesSheet = false
     @State private var showKeyboardSheet = false
+    @State private var showsShortcutFade = false
     @State private var manualIPInput: String = ""
     @State private var keyboardDraft = ""
     @State private var touchGlowNormalized: CGPoint? = nil
@@ -280,7 +281,7 @@ struct ContentView: View {
                     }
 
                     if transportMode == .wifi {
-                        connectionAction("IP 连接", icon: "network", caption: "IP", tint: prominentCyanTint) {
+                        connectionAction("IP 连接", icon: "network") {
                             manualIPInput = client.connectedHostIP.isEmpty ? client.lastSavedIP : client.connectedHostIP
                             showManualIPSheet = true
                         }
@@ -318,7 +319,6 @@ struct ContentView: View {
     private func connectionAction(
         _ title: String,
         icon: String,
-        caption: String? = nil,
         tint: Color? = nil,
         action: @escaping () -> Void
     ) -> some View {
@@ -326,21 +326,9 @@ struct ContentView: View {
             HapticManager.shared.actionTap()
             action()
         } label: {
-            VStack(spacing: 1) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                if let caption {
-                    Text(caption)
-                        .font(.system(size: 8, weight: .semibold))
-                }
-            }
-            .foregroundStyle(.primary)
-            .frame(width: 34, height: 34)
-            .adaptiveGlass(.regular, tint: tint, interactive: true, in: .circle, isDark: isDark)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
+            Image(systemName: icon)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ConnectionIconButtonStyle(tint: tint, isDark: isDark))
         .accessibilityLabel(title)
     }
 
@@ -547,55 +535,71 @@ struct ContentView: View {
     }
 
     private var shortcutBar: some View {
-        ScrollView(.horizontal) {
+        let edgeColor = isDark ? Color.black : Color(uiColor: .systemGroupedBackground)
+
+        return ScrollView(.horizontal) {
             AdaptiveGlassContainer(spacing: 7) {
                 HStack(spacing: 7) {
-                    liquidActionButton("复制", icon: "doc.on.doc", action: sendCopy)
-                        .frame(width: 65)
-                    liquidActionButton("粘贴", icon: "doc.on.clipboard", action: sendPaste)
-                        .frame(width: 65)
-                    liquidActionButton("撤回", icon: "arrow.uturn.backward", action: sendUndo)
-                        .frame(width: 65)
+                    liquidActionButton("复制", icon: "doc.on.doc", shortcut: true, action: sendCopy)
+                    liquidActionButton("粘贴", icon: "doc.on.clipboard", shortcut: true, action: sendPaste)
+                    liquidActionButton("撤回", icon: "arrow.uturn.backward", shortcut: true, action: sendUndo)
                         .disabled(!supportsKeyboardCommands)
                         .accessibilityHint(supportsKeyboardCommands ? "向电脑发送 Ctrl+Z" : "请更新电脑接收端")
-                    liquidActionButton("键盘", icon: "keyboard") { showKeyboardSheet = true }
-                        .frame(width: 65)
+                    liquidActionButton("键盘", icon: "keyboard", shortcut: true) { showKeyboardSheet = true }
                         .accessibilityHint("打开手机输入法，将文字发送到电脑")
 
-                    liquidActionButton("放大", icon: "plus.magnifyingglass", glassTint: isMagnifierActive ? .cyan.opacity(0.32) : nil, haptic: {
-                        if isMagnifierActive { HapticManager.shared.magnifierStep() }
-                        else { HapticManager.shared.magnifierOpened() }
-                    }, action: sendZoomIn)
-                    .frame(width: 65)
+                    liquidActionButton(
+                        "放大",
+                        icon: "plus.magnifyingglass",
+                        glassTint: isMagnifierActive ? .cyan.opacity(0.32) : nil,
+                        shortcut: true,
+                        haptic: {
+                            if isMagnifierActive { HapticManager.shared.magnifierStep() }
+                            else { HapticManager.shared.magnifierOpened() }
+                        },
+                        action: sendZoomIn
+                    )
                     .accessibilityLabel("放大电脑屏幕")
                     .accessibilityValue(isMagnifierActive ? "已开启" : "未开启")
 
-                    liquidActionButton("缩小", icon: "minus.magnifyingglass", haptic: {
+                    liquidActionButton("缩小", icon: "minus.magnifyingglass", shortcut: true, haptic: {
                         HapticManager.shared.magnifierStep()
                     }, action: sendZoomOut)
-                    .frame(width: 65)
                     .accessibilityLabel("缩小电脑屏幕")
 
-                    liquidActionButton("关放大", icon: "xmark.circle", haptic: {
+                    liquidActionButton("关放大", icon: "xmark.circle", shortcut: true, haptic: {
                         HapticManager.shared.magnifierClosed()
                     }, action: sendZoomClose)
-                    .frame(width: 80)
                     .accessibilityLabel("关闭电脑放大镜")
 
-                    liquidActionButton("开始", icon: "square.grid.2x2", action: sendOpenStartMenu)
-                        .frame(width: 65)
+                    liquidActionButton("开始", icon: "square.grid.2x2", shortcut: true, action: sendOpenStartMenu)
                         .accessibilityLabel("打开 Windows 开始菜单")
 
                     HoldActionButton(title: "删除", icon: "delete.left", isDark: isDark, action: sendBackspace)
-                        .frame(width: 70)
+                        .frame(width: 86)
                     HoldActionButton(title: "关闭窗口", icon: "xmark.square", isDark: isDark, action: sendCloseActiveWindow)
-                        .frame(width: 102)
+                        .frame(width: 114)
                 }
                 .frame(height: 44)
                 .padding(.bottom, 4)
+                .onGeometryChange(for: Bool.self) { proxy in
+                    guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+                    return proxy.frame(in: .scrollView).maxX > viewport.width + 1
+                } action: { hasMoreShortcuts in
+                    showsShortcutFade = hasMoreShortcuts
+                }
             }
         }
         .disabled(!activeIsConnected || scenePhase != .active)
+        .overlay(alignment: .trailing) {
+            LinearGradient(colors: [edgeColor.opacity(0), edgeColor], startPoint: .leading, endPoint: .trailing)
+                .frame(width: 28)
+                .padding(.bottom, 4)
+                .opacity(showsShortcutFade ? 1 : 0)
+                .animation(.easeOut(duration: 0.18), value: showsShortcutFade)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     private var scrollButtons: some View {
@@ -626,6 +630,7 @@ struct ContentView: View {
         icon: String,
         glassTint: Color? = nil,
         fontSize: CGFloat = 14,
+        shortcut: Bool = false,
         repeatable: Bool = false,
         haptic: (@MainActor () -> Void)? = nil,
         action: @escaping () -> Void
@@ -646,14 +651,22 @@ struct ContentView: View {
             }
             action()
         } label: {
-            Label(title, systemImage: icon)
-                .font(.system(size: fontSize, weight: .semibold))
-                .foregroundStyle(defaultForeground)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Capsule())
-                .adaptiveGlass(.regular, tint: glassTint, interactive: true, in: .capsule, isDark: isDark)
+            Group {
+                if shortcut {
+                    Label(title, systemImage: icon)
+                        .labelStyle(ShortcutLabelStyle())
+                } else {
+                    Label(title, systemImage: icon)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .font(.system(size: fontSize, weight: .semibold))
+            .foregroundStyle(defaultForeground)
+            .frame(maxHeight: .infinity)
+            .contentShape(Capsule())
+            .adaptiveGlass(.regular, tint: glassTint, interactive: true, in: .capsule, isDark: isDark)
         }
         .buttonStyle(.plain)
 
@@ -1022,6 +1035,38 @@ struct ContentView: View {
     }
 }
 
+private struct ConnectionIconButtonStyle: ButtonStyle {
+    let tint: Color?
+    let isDark: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 34, height: 34)
+            .adaptiveGlass(.regular, tint: tint, interactive: true, in: .circle, isDark: isDark)
+            .overlay {
+                Circle()
+                    .fill(Color.white.opacity(configuration.isPressed ? 0.10 : 0))
+                    .allowsHitTesting(false)
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct ShortcutLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.icon
+            configuration.title.lineLimit(1)
+        }
+        .padding(.horizontal, 15)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
 @MainActor
 private struct HoldActionButton: View {
     let title: String
@@ -1039,9 +1084,8 @@ private struct HoldActionButton: View {
     var body: some View {
         GeometryReader { proxy in
             Label(title, systemImage: icon)
+                .labelStyle(ShortcutLabelStyle())
                 .font(.system(size: 14, weight: .semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
                 .foregroundStyle(isDark ? Color.white : Color(red: 0.63, green: 0.08, blue: 0.15))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .adaptiveGlass(.regular, tint: .red.opacity(isDark ? 0.33 : 0.20), in: .capsule, isDark: isDark)
