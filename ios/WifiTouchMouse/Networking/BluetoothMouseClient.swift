@@ -293,6 +293,16 @@ final class BluetoothMouseClient: ObservableObject {
         sendBLECommand("backspace")
     }
 
+    func sendOpenStartMenu() {
+        guard connectionState.isConnected else { return }
+        sendBLECommand("open_start_menu")
+    }
+
+    func sendCloseActiveWindow() {
+        guard connectionState.isConnected else { return }
+        sendBLECommand("close_active_window")
+    }
+
     func sendZoomIn() {
         guard connectionState.isConnected else { return }
         sendBLECommand("zoom_in")

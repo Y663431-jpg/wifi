@@ -568,6 +568,7 @@ struct ContentView: View {
             VStack(spacing: 9) {
                 magnifierButtons.frame(height: 46)
                 shortcutButtons.frame(height: 44)
+                windowButtons.frame(height: 46)
                 bottomPhysicalButtons.frame(height: 56)
                 scrollButtons.frame(height: 44)
             }
@@ -669,6 +670,26 @@ struct ContentView: View {
                 action: sendBackspace
             )
             .accessibilityHint("删除光标左侧的字符或当前选中的内容")
+        }
+        .disabled(!activeIsConnected)
+    }
+
+    private var windowButtons: some View {
+        HStack(spacing: 10) {
+            liquidActionButton(
+                "开始",
+                icon: "square.grid.2x2",
+                action: sendOpenStartMenu
+            )
+            .accessibilityLabel("打开 Windows 开始菜单")
+
+            liquidActionButton(
+                "关闭窗口",
+                icon: "xmark.square",
+                glassTint: Color.red.opacity(isDark ? 0.32 : 0.18),
+                action: sendCloseActiveWindow
+            )
+            .accessibilityHint("只关闭电脑当前窗口，不关机")
         }
         .disabled(!activeIsConnected)
     }
@@ -1051,6 +1072,14 @@ struct ContentView: View {
 
     private func sendBackspace() {
         if transportMode == .wifi { client.sendBackspace() } else { bleClient.sendBackspace() }
+    }
+
+    private func sendOpenStartMenu() {
+        if transportMode == .wifi { client.sendOpenStartMenu() } else { bleClient.sendOpenStartMenu() }
+    }
+
+    private func sendCloseActiveWindow() {
+        if transportMode == .wifi { client.sendCloseActiveWindow() } else { bleClient.sendCloseActiveWindow() }
     }
 
     private func sendZoomIn() {

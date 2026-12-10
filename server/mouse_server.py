@@ -39,7 +39,7 @@ BLE_INFO_CHAR_UUID = "7F3A0004-9B4C-4E1A-A8F0-5C6D7E8F9A01"
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 ZOOM_LEVELS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
 MONITOR_DEFAULTTONEAREST = 2
@@ -513,6 +513,16 @@ class WindowsMouseController:
                 ctypes.c_int,
             )
             self._user32.SendInput.restype = ctypes.c_uint
+            self._user32.GetForegroundWindow.argtypes = ()
+            self._user32.GetForegroundWindow.restype = wintypes.HWND
+            self._user32.GetShellWindow.argtypes = ()
+            self._user32.GetShellWindow.restype = wintypes.HWND
+            self._user32.GetDesktopWindow.argtypes = ()
+            self._user32.GetDesktopWindow.restype = wintypes.HWND
+            self._user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+            self._user32.GetClassNameW.restype = ctypes.c_int
+            self._user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+            self._user32.PostMessageW.restype = wintypes.BOOL
 
         self.magnifier = WindowsMagnifierController(
             dry_run=self.dry_run,
@@ -582,6 +592,30 @@ class WindowsMouseController:
         with self._state_lock:
             if self._send_inputs(self._make_key_input(VK_BACK), key_up) == 1:
                 self._send_inputs(key_up)
+
+    def open_start_menu(self) -> None:
+        win_down = self._make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY)
+        win_up = self._make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)
+        with self._state_lock:
+            if self._send_inputs(win_down, win_up) == 1:
+                self._send_inputs(win_up)
+
+    def close_active_window(self) -> None:
+        """Ask only the foreground window to close, preserving its normal save prompt."""
+        if self.dry_run or self._user32 is None:
+            return
+        api = self._user32
+        hwnd = api.GetForegroundWindow()
+        if not hwnd or hwnd in (api.GetShellWindow(), api.GetDesktopWindow()):
+            return
+        class_name = ctypes.create_unicode_buffer(256)
+        if not api.GetClassNameW(hwnd, class_name, len(class_name)):
+            return
+        if class_name.value.casefold() in {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"}:
+            return
+        # Do not close a window that lost focus while being checked.
+        if api.GetForegroundWindow() == hwnd:
+            api.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
     def _send_win_shortcut(self, virtual_key: int) -> None:
         """分步带扫描码发送 Win + 组合键（兜底控制 Windows 系统放大镜），内置防卡键释放。"""
@@ -1648,6 +1682,12 @@ class WifiMouseServer:
         elif cmd == "backspace":
             self.tcp_click_count += 1
             self.mouse.backspace()
+        elif cmd == "open_start_menu":
+            self.tcp_click_count += 1
+            self.mouse.open_start_menu()
+        elif cmd == "close_active_window":
+            self.tcp_click_count += 1
+            self.mouse.close_active_window()
         elif cmd == "zoom_in":
             self.tcp_click_count += 1
             snap = self.mouse.zoom_in()

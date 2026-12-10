@@ -243,6 +243,16 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("backspace")
     }
 
+    func sendOpenStartMenu() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("open_start_menu")
+    }
+
+    func sendCloseActiveWindow() {
+        guard connectionState.isConnected else { return }
+        sendTCPCommand("close_active_window")
+    }
+
     func sendZoomIn() {
         guard connectionState.isConnected else { return }
         sendTCPCommand("zoom_in")
