@@ -24,6 +24,7 @@ final class BluetoothMouseClient: ObservableObject {
     @Published private(set) var isLeftButtonHeld: Bool = false
     @Published private(set) var isRightButtonHeld: Bool = false
     @Published private(set) var supportsKeyboardCommands = false
+    @Published private(set) var supportsTextEnter = false
     @Published private(set) var isMagnifierActive = false
 
     private var centralManager: CBCentralManager?
@@ -299,9 +300,10 @@ final class BluetoothMouseClient: ObservableObject {
         sendBLECommand("undo")
     }
 
-    func sendText(_ text: String) async -> RemoteTextResult {
+    func sendText(_ text: String, pressEnter: Bool) async -> RemoteTextResult {
         let bytes = Array(text.utf8)
         guard connectionState.isConnected, supportsKeyboardCommands,
+              !pressEnter || supportsTextEnter,
               !bytes.isEmpty, bytes.count <= RemoteTextSubmission.maximumBytes,
               let peripheral = activePeripheral, peripheral.state == .connected,
               let command = cmdCharacteristic, command.properties.contains(.write)
@@ -325,7 +327,8 @@ final class BluetoothMouseClient: ObservableObject {
                 var packet = Data([Self.textPacket])
                 packet.append(contentsOf: idBytes)
                 packet.append(contentsOf: sequence)
-                packet.append(end == bytes.count ? 1 : 0)
+                let finalFlags: UInt8 = pressEnter ? 3 : 1
+                packet.append(end == bytes.count ? finalFlags : 0)
                 packet.append(contentsOf: bytes[start..<end])
                 peripheral.writeValue(packet, for: command, type: .withResponse)
             }
@@ -442,6 +445,7 @@ final class BluetoothMouseClient: ObservableObject {
 
     private func clearActiveConnectionState() {
         supportsKeyboardCommands = false
+        supportsTextEnter = false
         receiverSupportsKeyboard = false
         isMagnifierActive = false
         textSubmission.connectionLost()
@@ -608,7 +612,12 @@ final class BluetoothMouseClient: ObservableObject {
         guard activePeripheral?.identifier == peripheral.identifier, characteristic === infoCharacteristic else { return }
         if data.first == Self.textPacket, data.count == 6 {
             let id = data.dropFirst().prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-            let result: RemoteTextResult = data.last == 1 ? .sent : .rejected
+            let result: RemoteTextResult
+            switch data.last {
+            case 1: result = .sent
+            case 2: result = .textOnly
+            default: result = .rejected
+            }
             textSubmission.finish(id: id, result: result)
             return
         }
@@ -619,6 +628,7 @@ final class BluetoothMouseClient: ObservableObject {
 
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         receiverSupportsKeyboard = obj["keyboard_input"] as? Bool == true
+        supportsTextEnter = obj["text_enter"] as? Bool == true
         updateKeyboardAvailability()
         isMagnifierActive = obj["zoom_active"] as? Bool == true
         if let hostname = obj["hostname"] as? String, !hostname.isEmpty {

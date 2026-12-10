@@ -62,6 +62,10 @@ struct ContentView: View {
         activeIsConnected && (transportMode == .wifi ? client.supportsKeyboardCommands : bleClient.supportsKeyboardCommands)
     }
 
+    private var supportsTextEnter: Bool {
+        activeIsConnected && (transportMode == .wifi ? client.supportsTextEnter : bleClient.supportsTextEnter)
+    }
+
     private var activeIsDragLocked: Bool {
         transportMode == .wifi ? client.isDragLocked : bleClient.isDragLocked
     }
@@ -148,6 +152,7 @@ struct ContentView: View {
                 draft: $keyboardDraft,
                 isConnected: activeIsConnected,
                 canSend: supportsKeyboardCommands,
+                canSendWithEnter: supportsTextEnter,
                 send: sendText
             )
         }
@@ -986,11 +991,11 @@ struct ContentView: View {
         if transportMode == .wifi { client.sendUndo() } else { bleClient.sendUndo() }
     }
 
-    private func sendText(_ text: String) async -> RemoteTextResult {
+    private func sendText(_ text: String, pressEnter: Bool) async -> RemoteTextResult {
         if transportMode == .wifi {
-            return await client.sendText(text)
+            return await client.sendText(text, pressEnter: pressEnter)
         }
-        return await bleClient.sendText(text)
+        return await bleClient.sendText(text, pressEnter: pressEnter)
     }
 
     private func sendBackspace() {
@@ -1168,7 +1173,8 @@ private struct RemoteKeyboardSheet: View {
     @Binding var draft: String
     let isConnected: Bool
     let canSend: Bool
-    let send: @MainActor (String) async -> RemoteTextResult
+    let canSendWithEnter: Bool
+    let send: @MainActor (String, Bool) async -> RemoteTextResult
 
     @Environment(\.dismiss) private var dismiss
     @State private var editor = RemoteTextView()
@@ -1210,7 +1216,32 @@ private struct RemoteKeyboardSheet: View {
                 } else if let failure {
                     Text(failure)
                         .foregroundStyle(.red)
+                } else if !canSendWithEnter {
+                    Text("更新 Windows 接收端后可使用「发送并回车」。")
+                        .foregroundStyle(.secondary)
                 }
+
+                HStack(spacing: 10) {
+                    Button {
+                        submit(pressEnter: false)
+                    } label: {
+                        Text("发送")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        submit(pressEnter: true)
+                    } label: {
+                        Label("发送并回车", systemImage: "return")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSendWithEnter)
+                }
+                .font(.body.weight(.semibold))
+                .controlSize(.large)
+                .disabled(!canSend || isSending || draft.isEmpty || isTooLong)
             }
             .font(.footnote)
             .padding(16)
@@ -1221,11 +1252,6 @@ private struct RemoteKeyboardSheet: View {
                     Button("取消") { dismiss() }
                         .disabled(isSending)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("发送", action: submit)
-                        .fontWeight(.semibold)
-                        .disabled(!canSend || isSending || draft.isEmpty || isTooLong)
-                }
             }
         }
         .interactiveDismissDisabled(isSending)
@@ -1234,11 +1260,13 @@ private struct RemoteKeyboardSheet: View {
                 editor.becomeFirstResponder()
             }
         }
-        .onChange(of: draft) { _, _ in failure = nil }
+        .onChange(of: draft) { _, current in
+            if !current.isEmpty { failure = nil }
+        }
     }
 
-    private func submit() {
-        guard canSend && !isSending else { return }
+    private func submit(pressEnter: Bool) {
+        guard canSend, !isSending, !pressEnter || canSendWithEnter else { return }
         // 先结束中文输入法的标记文本，再读取编辑框中的完整内容。
         editor.unmarkText()
         draft = editor.text ?? ""
@@ -1249,12 +1277,16 @@ private struct RemoteKeyboardSheet: View {
         failure = nil
         isSending = true
         Task { @MainActor in
-            let result = await send(text)
+            let result = await send(text, pressEnter)
             isSending = false
             switch result {
             case .sent:
                 draft = ""
                 dismiss()
+            case .textOnly:
+                editor.text = ""
+                draft = ""
+                failure = "文字已输入电脑，请在电脑上按回车。"
             case .rejected:
                 failure = "电脑未能完整输入，草稿已保留。"
             case .unconfirmed:

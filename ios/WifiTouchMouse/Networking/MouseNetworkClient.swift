@@ -4,6 +4,7 @@ import UIKit
 
 enum RemoteTextResult {
     case sent
+    case textOnly
     case rejected
     case unconfirmed
 }
@@ -53,6 +54,7 @@ final class MouseNetworkClient: ObservableObject {
     @Published private(set) var isLeftButtonHeld: Bool = false
     @Published private(set) var isRightButtonHeld: Bool = false
     @Published private(set) var supportsKeyboardCommands = false
+    @Published private(set) var supportsTextEnter = false
     @Published private(set) var isMagnifierActive = false
 
     static let lastIPStorageKey = "WifiTouchMouse.lastHostIP"
@@ -288,12 +290,14 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("undo")
     }
 
-    func sendText(_ text: String) async -> RemoteTextResult {
+    func sendText(_ text: String, pressEnter: Bool) async -> RemoteTextResult {
         guard connectionState.isConnected, supportsKeyboardCommands,
+              !pressEnter || supportsTextEnter,
               !text.isEmpty, text.utf8.count <= RemoteTextSubmission.maximumBytes else { return .rejected }
 
         return await textSubmission.send(timeout: 5_000_000_000) { id in
-            sendTCPCommand("input_text", extra: ["id": String(id), "text": text]) { [weak self] in
+            let command = pressEnter ? "input_text_enter" : "input_text"
+            sendTCPCommand(command, extra: ["id": String(id), "text": text]) { [weak self] in
                 self?.textSubmission.finish(id: id, result: .unconfirmed)
             }
         }
@@ -442,6 +446,7 @@ final class MouseNetworkClient: ObservableObject {
             switch cmd {
             case "welcome":
                 supportsKeyboardCommands = obj["keyboard_input"] as? Bool == true
+                supportsTextEnter = obj["text_enter"] as? Bool == true
                 isMagnifierActive = obj["zoom_active"] as? Bool == true
                 if let hostname = obj["hostname"] as? String, !hostname.isEmpty {
                     connectedHostName = hostname
@@ -455,7 +460,14 @@ final class MouseNetworkClient: ObservableObject {
                     ?? ((obj["actual_level"] as? Double ?? 1) > 1.01)
             case "input_text_result":
                 guard let rawID = obj["id"] as? String, let id = UInt32(rawID) else { continue }
-                let result: RemoteTextResult = obj["ok"] as? Bool == true ? .sent : .rejected
+                let result: RemoteTextResult
+                if obj["ok"] as? Bool == true {
+                    result = .sent
+                } else if obj["text_only"] as? Bool == true {
+                    result = .textOnly
+                } else {
+                    result = .rejected
+                }
                 textSubmission.finish(id: id, result: result)
             default:
                 break
@@ -485,6 +497,7 @@ final class MouseNetworkClient: ObservableObject {
 
     private func teardownConnections(resetUserFlag: Bool) {
         supportsKeyboardCommands = false
+        supportsTextEnter = false
         isMagnifierActive = false
         textSubmission.connectionLost()
         connectionToken = UUID()

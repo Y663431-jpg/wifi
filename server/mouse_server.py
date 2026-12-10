@@ -27,6 +27,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from enum import IntEnum
 from typing import Optional
 
 # 端口与 BLE UUID 常量
@@ -60,6 +61,7 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
+VK_RETURN = 0x0D
 VK_CONTROL = 0x11
 VK_ESCAPE = 0x1B
 VK_C = 0x43
@@ -503,6 +505,12 @@ class WindowsMagnifierController:
             self._worker_thread.join(timeout=1.5)
 
 
+class TextInputResult(IntEnum):
+    REJECTED = 0
+    SENT = 1
+    TEXT_ONLY = 2
+
+
 class WindowsMouseController:
     """直接调用 Windows user32.dll 的 SendInput 实现高精度低延迟鼠标控制。"""
 
@@ -602,16 +610,16 @@ class WindowsMouseController:
     def undo(self) -> None:
         self._send_control_shortcut(VK_Z)
 
-    def send_text(self, text: str) -> bool:
+    def send_text(self, text: str, *, press_enter: bool = False) -> TextInputResult:
         if not isinstance(text, str) or not text or "\0" in text:
-            return False
+            return TextInputResult.REJECTED
         try:
             if len(text.encode("utf-8")) > REMOTE_TEXT_MAX_BYTES:
-                return False
+                return TextInputResult.REJECTED
             # Win32 编辑控件以 CR 表示换行，Unicode 输入无需切换输入法或剪贴板。
             utf16 = text.replace("\r\n", "\r").replace("\n", "\r").encode("utf-16-le")
         except UnicodeError:
-            return False
+            return TextInputResult.REJECTED
 
         inputs = []
         for (code_unit,) in struct.iter_unpack("<H", utf16):
@@ -623,11 +631,23 @@ class WindowsMouseController:
             up.ki = KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
             inputs.extend((down, up))
 
+        text_events = len(inputs)
+        if press_enter:
+            inputs.extend((
+                self._make_key_input(VK_RETURN),
+                self._make_key_input(VK_RETURN, KEYEVENTF_KEYUP),
+            ))
+
         with self._state_lock:
+            # 一次提交文字和回车，避免其他输入插入它们之间。
             sent = self._send_inputs(*inputs)
             if sent % 2:
                 self._send_inputs(inputs[sent])
-            return sent == len(inputs)
+        if sent < text_events:
+            return TextInputResult.REJECTED
+        if press_enter and sent == text_events:
+            return TextInputResult.TEXT_ONLY
+        return TextInputResult.SENT
 
     def backspace(self) -> None:
         key_up = self._make_key_input(VK_BACK, KEYEVENTF_KEYUP)
@@ -1168,6 +1188,7 @@ class BleMouseService:
                         "hostname": self.server.hostname,
                         "version": APP_VERSION,
                         "keyboard_input": True,
+                        "text_enter": True,
                         "zoom_active": self.server.mouse.get_zoom_status()["active"],
                     },
                     ensure_ascii=False,
@@ -1558,6 +1579,7 @@ class WifiMouseServer:
                 "hostname": self.hostname,
                 "version": APP_VERSION,
                 "keyboard_input": True,
+                "text_enter": True,
                 "zoom_active": self.mouse.get_zoom_status()["active"],
             }
             conn.sendall((json.dumps(welcome, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -1682,10 +1704,11 @@ class WifiMouseServer:
         if not 9 <= len(packet) <= 512:
             return None
 
-        # 与 iOS 的文本写入格式一致：标记、请求 ID、序号、结束标记、原始 UTF-8 字节。
+        # 标记、请求 ID、序号、标志、原始 UTF-8 字节。标志 3 表示收尾并回车。
         request_id = packet[1:5]
         sequence = int.from_bytes(packet[5:7], "big")
-        final = packet[7] == 1
+        flags = packet[7]
+        final = flags in (1, 3)
         payload = packet[8:]
         reply_prefix = bytes((BLE_TEXT_PACKET,)) + request_id
 
@@ -1704,7 +1727,7 @@ class WifiMouseServer:
             if transfer is None or transfer[0] <= now or sequence != transfer[1]:
                 return reply_prefix + b"\0" if final else None
             deadline, _, received = transfer
-            if packet[7] > 1 or len(received) + len(payload) > REMOTE_TEXT_MAX_BYTES:
+            if flags not in (0, 1, 3) or len(received) + len(payload) > REMOTE_TEXT_MAX_BYTES:
                 return reply_prefix + b"\0"
             received.extend(payload)
             if not final:
@@ -1716,7 +1739,8 @@ class WifiMouseServer:
             text = received.decode("utf-8")
         except UnicodeError:
             return reply_prefix + b"\0"
-        return reply_prefix + bytes((self.mouse.send_text(text),))
+        result = self.mouse.send_text(text, press_enter=flags == 3)
+        return reply_prefix + bytes((result,))
 
     def handle_ble_command(self, line: str) -> Optional[bytes]:
         """处理 BLE 可靠控制通道发来的点击、快捷键、握手与断开指令。"""
@@ -1779,11 +1803,14 @@ class WifiMouseServer:
         elif cmd == "undo":
             self.tcp_click_count += 1
             self.mouse.undo()
-        elif cmd == "input_text" and conn is not None:
+        elif cmd in ("input_text", "input_text_enter") and conn is not None:
             request_id = msg.get("id")
             if isinstance(request_id, str) and 1 <= len(request_id) <= 10 and request_id.isascii() and request_id.isdigit():
-                ok = self.mouse.send_text(msg.get("text"))
-                self._send_tcp_reply(conn, {"cmd": "input_text_result", "id": request_id, "ok": ok})
+                result = self.mouse.send_text(msg.get("text"), press_enter=cmd == "input_text_enter")
+                reply = {"cmd": "input_text_result", "id": request_id, "ok": result == TextInputResult.SENT}
+                if result == TextInputResult.TEXT_ONLY:
+                    reply["text_only"] = True
+                self._send_tcp_reply(conn, reply)
         elif cmd == "backspace":
             self.tcp_click_count += 1
             self.mouse.backspace()
@@ -2462,22 +2489,21 @@ class WindowsTrayIcon:
 
 
 class DarkStatusWindow:
-    BG = "#0B1021"
-    CARD_BG = "#182746"
-    CARD_BORDER = "#3D567F"
-    WELL_BG = "#101A32"
-    BADGE_BG = "#1E3154"
-    TEXT_PRIMARY = "#F7FAFF"
-    TEXT_SECONDARY = "#C0CCEA"
-    ACCENT = "#A6EAFF"
-    ACCENT_HOVER = "#C8F5FF"
-    ACCENT_INK = "#102044"
-    VIOLET = "#D7BBFF"
-    SUCCESS = "#8FFFE0"
-    WARNING = "#FFE0B3"
-    DANGER = "#FFB9BC"
-    BTN_SECONDARY = "#2C3B63"
-    BTN_SECONDARY_HOVER = "#41527C"
+    BG = "#101115"
+    CARD_BG = "#191B21"
+    CARD_BORDER = "#323641"
+    WELL_BG = "#13151A"
+    BADGE_BG = "#20232B"
+    TEXT_PRIMARY = "#F1F3F7"
+    TEXT_SECONDARY = "#B2B8C5"
+    ACCENT = "#A1E5F0"
+    ACCENT_HOVER = "#C0F2FA"
+    ACCENT_INK = "#11242B"
+    SUCCESS = "#89DFB4"
+    WARNING = "#F2CC90"
+    DANGER = "#FFADB5"
+    BTN_SECONDARY = "#262A33"
+    BTN_SECONDARY_HOVER = "#343947"
 
     def __init__(self, server: WifiMouseServer, start_minimized: bool = False):
         import tkinter as tk
@@ -2491,6 +2517,7 @@ class DarkStatusWindow:
         self._tray_notified_once = False
         self._last_tray_tip = ""
         self._tray = None
+        self._copy_feedback_job = None
 
         enable_windows_dpi_awareness()
 
@@ -2498,7 +2525,7 @@ class DarkStatusWindow:
         self.root.withdraw()
         self.root.title("无线触控板 · Windows 接收端")
         self.root.configure(bg=self.BG)
-        self.root.resizable(False, False)
+        self.root.resizable(True, True)
 
         # 为主窗口设置专属任务栏/标题栏图标（优先 app_icon.ico，其次 exe 内置图标）
         if platform.system() == "Windows":
@@ -2518,8 +2545,9 @@ class DarkStatusWindow:
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
         # 按实际字体尺寸计算窗口，避免高 DPI 下裁切文字和操作按钮。
-        win_w = min(max(500, self.root.winfo_reqwidth()), screen_w - 32)
-        win_h = min(max(590, self.root.winfo_reqheight()), screen_h - 80)
+        win_w = min(max(540, self.root.winfo_reqwidth()), screen_w - 32)
+        win_h = min(max(560, self.root.winfo_reqheight()), screen_h - 80)
+        self.root.minsize(min(win_w, 510), min(win_h, self.root.winfo_reqheight() - 30))
         pos_x = max((screen_w - win_w) // 2, 0)
         pos_y = max((screen_h - win_h) // 2, 0)
         self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
@@ -2551,6 +2579,8 @@ class DarkStatusWindow:
         # 设置窗口标题栏在 Windows 10/11 上使用深色模式
         self._apply_windows_dark_titlebar()
 
+        if self._tray is None:
+            self.tip_label.configure(text="关闭窗口会停止接收。")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _schedule_ui(self, fn) -> None:
@@ -2579,344 +2609,183 @@ class DarkStatusWindow:
         tk = self.tk
         font_family = "Microsoft YaHei UI" if platform.system() == "Windows" else "Sans"
 
-        outer = tk.Frame(self.root, bg=self.BG, padx=20, pady=18)
+        def label(parent, text, *, bg, size=9, bold=False, color=None, monospace=False):
+            return tk.Label(
+                parent, text=text, bg=bg, fg=color or self.TEXT_PRIMARY,
+                font=("Consolas" if monospace else font_family, size, "bold" if bold else "normal"),
+                anchor="w", justify="left", padx=0, pady=0,
+            )
+
+        def card(parent, *, padx=14, pady=12):
+            return tk.Frame(
+                parent, bg=self.CARD_BG, padx=padx, pady=pady,
+                highlightthickness=1, highlightbackground=self.CARD_BORDER,
+            )
+
+        def button(parent, text, command, *, surface, primary=False, color=None):
+            text_color = color or (self.ACCENT_INK if primary else self.TEXT_PRIMARY)
+            return tk.Button(
+                parent, text=text, command=command, font=(font_family, 9, "bold" if primary else "normal"),
+                fg=text_color, bg=self.ACCENT if primary else self.BTN_SECONDARY,
+                activeforeground=text_color, activebackground=self.ACCENT_HOVER if primary else self.BTN_SECONDARY_HOVER,
+                relief="flat", overrelief="flat", bd=0, padx=12, pady=6, cursor="hand2",
+                highlightthickness=1, highlightbackground=surface, highlightcolor=self.ACCENT, takefocus=True,
+            )
+
+        outer = tk.Frame(self.root, bg=self.BG, padx=18, pady=15)
         outer.pack(fill="both", expand=True)
+        outer.grid_columnconfigure(0, weight=1)
+        outer.grid_rowconfigure(3, weight=1)
 
-        # 顶部标题与连接状态徽章
         header = tk.Frame(outer, bg=self.BG)
-        header.pack(fill="x", pady=(0, 14))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        header.grid_columnconfigure(1, weight=1)
 
-        mark = tk.Canvas(header, width=42, height=42, bg=self.BG, highlightthickness=0)
-        mark.pack(side="left", padx=(0, 11))
+        mark = tk.Canvas(header, width=40, height=40, bg=self.BG, highlightthickness=0)
+        mark.grid(row=0, column=0, padx=(0, 10))
         mark.create_polygon(
-            13, 1, 29, 1, 40, 8, 41, 29, 34, 40, 13, 41, 2, 34, 1, 13,
-            fill=self.ACCENT, outline="#DAF7FF", smooth=True
+            11, 2, 29, 2, 38, 11, 38, 29, 29, 38, 11, 38, 2, 29, 2, 11,
+            fill=self.ACCENT, outline="", smooth=True,
         )
-        mark.create_polygon(13, 9, 30, 24, 23, 24, 26, 31, 22, 33, 18, 26, 13, 29,
-                            fill=self.ACCENT_INK, outline="")
+        mark.create_polygon(
+            12, 9, 29, 23, 22, 24, 25, 31, 21, 33, 17, 26, 12, 30,
+            fill=self.ACCENT_INK, outline="",
+        )
 
         title_box = tk.Frame(header, bg=self.BG)
-        title_box.pack(side="left")
-
-        tk.Label(
-            title_box,
-            text="无线触控板",
-            font=(font_family, 17, "bold"),
-            fg=self.TEXT_PRIMARY,
-            bg=self.BG,
-        ).pack(anchor="w")
-
-        tk.Label(
-            title_box,
-            text=f"Windows 接收端 · {self.server.hostname}",
-            font=(font_family, 9),
-            fg=self.TEXT_SECONDARY,
-            bg=self.BG,
+        title_box.grid(row=0, column=1, sticky="w")
+        label(title_box, "无线触控板", bg=self.BG, size=17, bold=True).pack(anchor="w")
+        label(
+            title_box, f"Windows 接收端 · {self.server.hostname}",
+            bg=self.BG, color=self.TEXT_SECONDARY,
         ).pack(anchor="w", pady=(2, 0))
 
-        self.status_badge = tk.Frame(
-            header,
-            bg=self.BADGE_BG,
-            highlightbackground=self.CARD_BORDER,
-            highlightthickness=1,
-            padx=10,
-            pady=5,
+        status_badge = tk.Frame(
+            header, bg=self.BADGE_BG, padx=10, pady=5,
+            highlightthickness=1, highlightbackground=self.CARD_BORDER,
         )
-        self.status_badge.pack(side="right", anchor="n")
-
+        status_badge.grid(row=0, column=2, sticky="e", padx=(10, 0))
         self.status_dot = tk.Canvas(
-            self.status_badge, width=10, height=10, bg=self.BADGE_BG, highlightthickness=0
+            status_badge, width=9, height=9, bg=self.BADGE_BG, highlightthickness=0,
         )
         self.status_dot.pack(side="left", padx=(0, 6))
-        self.dot_id = self.status_dot.create_oval(1, 1, 9, 9, fill=self.WARNING, outline="")
-
-        self.status_text = tk.Label(
-            self.status_badge,
-            text="等待连接",
-            font=(font_family, 9, "bold"),
-            fg=self.TEXT_PRIMARY,
-            bg=self.BADGE_BG,
-        )
+        self.dot_id = self.status_dot.create_oval(1, 1, 8, 8, fill=self.WARNING, outline="")
+        self.status_text = label(status_badge, "等待连接", bg=self.BADGE_BG, bold=True)
         self.status_text.pack(side="left")
 
-        # 卡片 1：网络与端口信息
-        net_card = tk.Frame(
-            outer,
-            bg=self.CARD_BG,
-            highlightbackground=self.CARD_BORDER,
-            highlightthickness=1,
-            padx=16,
-            pady=14,
+        network = card(outer)
+        network.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        address = tk.Frame(network, bg=self.CARD_BG)
+        address.pack(fill="x")
+        address.grid_columnconfigure(0, weight=1)
+        address_box = tk.Frame(address, bg=self.CARD_BG)
+        address_box.grid(row=0, column=0, sticky="w")
+        label(address_box, "本机局域网 IP", bg=self.CARD_BG, color=self.TEXT_SECONDARY).pack(anchor="w")
+        label(
+            address_box, self._primary_ip, bg=self.CARD_BG, size=24, bold=True, monospace=True,
+        ).pack(anchor="w", pady=(2, 0))
+        self.copy_ip_button = button(
+            address, "复制 IP", self._copy_ip, surface=self.CARD_BG, primary=True,
         )
-        net_card.pack(fill="x", pady=(0, 12))
-
-        ip_row = tk.Frame(net_card, bg=self.CARD_BG)
-        ip_row.pack(fill="x")
-
-        tk.Label(
-            ip_row,
-            text="本机局域网 IP",
-            font=(font_family, 9),
-            fg=self.TEXT_SECONDARY,
-            bg=self.CARD_BG,
-        ).pack(side="left")
-
-        copy_btn = tk.Button(
-            ip_row,
-            text="复制 IP",
-            command=self._copy_ip,
-            font=(font_family, 8),
-            fg=self.TEXT_PRIMARY,
-            bg=self.BTN_SECONDARY,
-            activebackground=self.BTN_SECONDARY_HOVER,
-            activeforeground=self.TEXT_PRIMARY,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=2,
-            cursor="hand2",
-        )
-        copy_btn.pack(side="right")
-
-        self.ip_label = tk.Label(
-            net_card,
-            text=self._primary_ip,
-            font=("Consolas", 20, "bold"),
-            fg=self.ACCENT,
-            bg=self.CARD_BG,
-        )
-        self.ip_label.pack(anchor="w", pady=(4, 2))
+        self.copy_ip_button.grid(row=0, column=1, sticky="e", padx=(12, 0))
 
         if len(self._lan_ips) > 1:
-            extra_ips = "  |  ".join(self._lan_ips[1:4])
-            tk.Label(
-                net_card,
-                text=f"其他网卡：{extra_ips}",
-                font=(font_family, 8),
-                fg=self.TEXT_SECONDARY,
-                bg=self.CARD_BG,
-            ).pack(anchor="w", pady=(0, 6))
+            extra_ips = "  ·  ".join(self._lan_ips[1:4])
+            label(
+                network, f"其他网卡  {extra_ips}", bg=self.CARD_BG, size=8, color=self.TEXT_SECONDARY,
+            ).pack(anchor="w", pady=(4, 0))
 
-        tk.Frame(net_card, bg=self.CARD_BORDER, height=1).pack(fill="x", pady=8)
+        tk.Frame(network, bg=self.CARD_BORDER, height=1).pack(fill="x", pady=(10, 8))
+        transports = tk.Frame(network, bg=self.CARD_BG)
+        transports.pack(fill="x")
+        transports.grid_columnconfigure((0, 1), weight=1, uniform="transports")
+        for column, title in enumerate(("Wi-Fi", "蓝牙 BLE")):
+            cell = tk.Frame(transports, bg=self.CARD_BG)
+            cell.grid(row=0, column=column, sticky="new", padx=(0, 8) if column == 0 else (8, 0))
+            label(cell, title, bg=self.CARD_BG, bold=True).pack(anchor="w")
+            status = label(cell, "", bg=self.CARD_BG, color=self.TEXT_SECONDARY)
+            status.pack(anchor="w", fill="x", pady=(2, 0))
+            cell.bind("<Configure>", lambda event, item=status: item.configure(wraplength=event.width))
+            if column == 0:
+                self.wifi_label = status
+            else:
+                self.ble_label = status
 
         ports_text = (
-            f"移动/滚轮 UDP {self.server.udp_move_port}   ·   "
-            f"点击 TCP {self.server.tcp_click_port}   ·   "
-            f"发现 UDP {self.server.udp_discover_port}"
+            f"端口  移动 UDP {self.server.udp_move_port}  ·  控制 TCP {self.server.tcp_click_port}"
+            f"  ·  发现 UDP {self.server.udp_discover_port}"
         )
-        tk.Label(
-            net_card,
-            text=ports_text,
-            font=(font_family, 9),
-            fg=self.TEXT_SECONDARY,
-            bg=self.CARD_BG,
-        ).pack(anchor="w")
+        label(network, ports_text, bg=self.CARD_BG, size=8, color=self.TEXT_SECONDARY).pack(
+            anchor="w", pady=(8, 0),
+        )
 
-        self.ble_label = tk.Label(
-            net_card,
-            text="蓝牙 BLE：正在初始化...",
-            font=(font_family, 9),
-            fg=self.ACCENT,
-            bg=self.CARD_BG,
+        device = card(outer)
+        device.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        label(device, "当前手机", bg=self.CARD_BG, color=self.TEXT_SECONDARY).pack(anchor="w")
+        self.client_label = label(device, "未连接", bg=self.CARD_BG, size=14, bold=True)
+        self.client_label.pack(anchor="w", fill="x", pady=(3, 0))
+        self.client_detail_label = label(
+            device, "在手机上选择这台电脑，或手动输入上方 IP。", bg=self.CARD_BG, color=self.TEXT_SECONDARY,
         )
-        self.ble_label.pack(anchor="w", pady=(5, 0))
+        self.client_detail_label.pack(anchor="w", fill="x", pady=(2, 0))
+        self.client_label.bind("<Configure>", lambda event: self.client_label.configure(wraplength=event.width))
+        self.client_detail_label.bind(
+            "<Configure>", lambda event: self.client_detail_label.configure(wraplength=event.width),
+        )
 
-        # 卡片 2：当前连接与输入状态
-        conn_card = tk.Frame(
-            outer,
-            bg=self.CARD_BG,
-            highlightbackground=self.CARD_BORDER,
-            highlightthickness=1,
-            padx=16,
-            pady=12,
-        )
-        conn_card.pack(fill="x", pady=(0, 12))
+        counters = tk.Frame(device, bg=self.CARD_BG)
+        counters.pack(fill="x", pady=(10, 0))
+        counters.grid_columnconfigure((0, 1), weight=1, uniform="counters")
+        for column, title in enumerate(("移动与滚动", "点击与按键")):
+            cell = tk.Frame(counters, bg=self.WELL_BG, padx=10, pady=6)
+            cell.grid(row=0, column=column, sticky="ew", padx=(0, 4) if column == 0 else (4, 0))
+            label(cell, title, bg=self.WELL_BG, size=8, color=self.TEXT_SECONDARY).pack(anchor="w")
+            count = label(cell, "0", bg=self.WELL_BG, size=13, bold=True, monospace=True)
+            count.pack(anchor="w", pady=(1, 0))
+            if column == 0:
+                self.udp_count_label = count
+            else:
+                self.tcp_count_label = count
 
-        self.client_label = tk.Label(
-            conn_card,
-            text="当前手机：未连接（请确保手机与电脑在同一 Wi-Fi）",
-            font=(font_family, 9),
-            fg=self.TEXT_PRIMARY,
-            bg=self.CARD_BG,
-        )
-        self.client_label.pack(anchor="w")
+        self.state_label = label(device, "按键正常  ·  累计 0 条指令", bg=self.CARD_BG, size=8, color=self.TEXT_SECONDARY)
+        self.state_label.pack(anchor="w", pady=(7, 0))
+        self.inject_warn_label = label(device, "", bg=self.CARD_BG, size=8, color=self.DANGER)
 
-        self.state_label = tk.Label(
-            conn_card,
-            text="按键状态：正常   |   总指令：0",
-            font=(font_family, 9),
-            fg=self.TEXT_SECONDARY,
-            bg=self.CARD_BG,
-        )
-        self.state_label.pack(anchor="w", pady=(6, 8))
-
-        # 实时收包计数器（区分 UDP 移动/滚轮 与 TCP 点击）
-        counter_row = tk.Frame(conn_card, bg=self.CARD_BG)
-        counter_row.pack(fill="x")
-
-        udp_box = tk.Frame(
-            counter_row,
-            bg=self.WELL_BG,
-            highlightbackground=self.CARD_BORDER,
-            highlightthickness=1,
-            padx=10,
-            pady=6,
-        )
-        udp_box.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        tk.Label(
-            udp_box,
-            text=f"移动与滚动 · UDP {self.server.udp_move_port} / 蓝牙",
-            font=(font_family, 8),
-            fg=self.TEXT_SECONDARY,
-            bg=self.WELL_BG,
-        ).pack(anchor="w")
-        self.udp_count_label = tk.Label(
-            udp_box,
-            text="0",
-            font=("Consolas", 14, "bold"),
-            fg=self.ACCENT,
-            bg=self.WELL_BG,
-        )
-        self.udp_count_label.pack(anchor="w", pady=(2, 0))
-
-        tcp_box = tk.Frame(
-            counter_row,
-            bg=self.WELL_BG,
-            highlightbackground=self.CARD_BORDER,
-            highlightthickness=1,
-            padx=10,
-            pady=6,
-        )
-        tcp_box.pack(side="right", fill="x", expand=True, padx=(6, 0))
-        tk.Label(
-            tcp_box,
-            text=f"点击与按键 · TCP {self.server.tcp_click_port} / 蓝牙",
-            font=(font_family, 8),
-            fg=self.TEXT_SECONDARY,
-            bg=self.WELL_BG,
-        ).pack(anchor="w")
-        self.tcp_count_label = tk.Label(
-            tcp_box,
-            text="0",
-            font=("Consolas", 14, "bold"),
-            fg=self.VIOLET,
-            bg=self.WELL_BG,
-        )
-        self.tcp_count_label.pack(anchor="w", pady=(2, 0))
-
-        self.inject_warn_label = tk.Label(
-            conn_card,
-            text="",
-            font=(font_family, 8),
-            fg=self.DANGER,
-            bg=self.CARD_BG,
-        )
-        self.inject_warn_label.pack(anchor="w", pady=(4, 0))
-
-        # 卡片 3：日志简报
-        log_card = tk.Frame(
-            outer,
-            bg=self.CARD_BG,
-            highlightbackground=self.CARD_BORDER,
-            highlightthickness=1,
-            padx=12,
-            pady=10,
-        )
-        tk.Label(
-            log_card,
-            text="运行日志",
-            font=(font_family, 8, "bold"),
-            fg=self.TEXT_SECONDARY,
-            bg=self.CARD_BG,
-        ).pack(anchor="w", pady=(0, 4))
-
+        logs = card(outer, padx=12, pady=9)
+        logs.grid(row=3, column=0, sticky="nsew", pady=(0, 11))
+        label(logs, "运行日志", bg=self.CARD_BG, bold=True).pack(anchor="w", pady=(0, 5))
         self.log_text = tk.Text(
-            log_card,
-            width=42,
-            height=4,
-            bg=self.WELL_BG,
-            fg=self.TEXT_SECONDARY,
-            padx=8,
-            pady=6,
-            font=("Consolas", 8),
-            relief="flat",
-            bd=0,
-            wrap="word",
-            state="disabled",
+            logs, width=35, height=3, bg=self.WELL_BG, fg=self.TEXT_SECONDARY,
+            padx=9, pady=6, font=(font_family, 8), relief="flat", bd=0,
+            wrap="word", state="disabled", highlightthickness=0,
         )
         self.log_text.pack(fill="both", expand=True)
 
-        # 底部操作按钮区
-        btn_row = tk.Frame(outer, bg=self.BG)
+        actions = tk.Frame(outer, bg=self.BG)
+        actions.grid(row=4, column=0, sticky="ew")
+        button(actions, "防火墙放行", self._on_add_firewall, surface=self.BG).pack(side="left")
+        button(actions, "退出", self._quit_app, surface=self.BG, color=self.DANGER).pack(side="right")
+        button(actions, "释放按键", self._on_release_keys, surface=self.BG).pack(side="right", padx=(0, 8))
 
-        self.fw_btn = tk.Button(
-            btn_row,
-            text="一键添加防火墙放行规则",
-            command=self._on_add_firewall,
-            font=(font_family, 10, "bold"),
-            fg=self.ACCENT_INK,
-            bg=self.ACCENT,
-            activebackground=self.ACCENT_HOVER,
-            activeforeground=self.ACCENT_INK,
-            relief="flat",
-            bd=0,
-            padx=14,
-            pady=9,
-            cursor="hand2",
+        self.tip_label = label(
+            outer, "关闭窗口后，接收器会继续在系统托盘运行。",
+            bg=self.BG, size=8, color=self.TEXT_SECONDARY,
         )
-        self.fw_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
-
-        exit_btn = tk.Button(
-            btn_row,
-            text="退出",
-            command=self._quit_app,
-            font=(font_family, 9),
-            fg=self.DANGER,
-            bg=self.BTN_SECONDARY,
-            activebackground=self.BTN_SECONDARY_HOVER,
-            activeforeground=self.DANGER,
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=9,
-            cursor="hand2",
-        )
-        exit_btn.pack(side="right", padx=(8, 0))
-
-        release_btn = tk.Button(
-            btn_row,
-            text="释放按键",
-            command=self._on_release_keys,
-            font=(font_family, 9),
-            fg=self.TEXT_PRIMARY,
-            bg=self.BTN_SECONDARY,
-            activebackground=self.BTN_SECONDARY_HOVER,
-            activeforeground=self.TEXT_PRIMARY,
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=9,
-            cursor="hand2",
-        )
-        release_btn.pack(side="right")
-
-        self.tip_label = tk.Label(
-            outer,
-            text="提示：点击右上角 × 会缩到系统托盘后台运行，右键托盘图标或点「退出」彻底关闭。",
-            font=(font_family, 8),
-            fg=self.TEXT_SECONDARY,
-            bg=self.BG,
-            anchor="w",
-        )
-        self.tip_label.pack(side="bottom", fill="x", pady=(8, 0))
-        btn_row.pack(side="bottom", fill="x")
-        log_card.pack(fill="both", expand=True, pady=(0, 12))
+        self.tip_label.grid(row=5, column=0, sticky="ew", pady=(7, 0))
 
     def _copy_ip(self) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(self._primary_ip)
         self.root.update()
         self._append_log(f"已复制局域网 IP：{self._primary_ip}")
+        if self._copy_feedback_job is not None:
+            self.root.after_cancel(self._copy_feedback_job)
+        self.copy_ip_button.configure(text="已复制")
+        self._copy_feedback_job = self.root.after(1400, self._clear_copy_feedback)
+
+    def _clear_copy_feedback(self) -> None:
+        self._copy_feedback_job = None
+        self.copy_ip_button.configure(text="复制 IP")
 
     def _on_add_firewall(self) -> None:
         ok, msg = add_windows_firewall_rules()
@@ -2942,77 +2811,69 @@ class DarkStatusWindow:
 
     def _poll_status(self) -> None:
         snap = self.server.get_snapshot()
+        wifi_connected = snap["wifi_connected"]
+        ble_connected = snap["ble_connected"]
+        self.wifi_label.configure(
+            text="已连接" if wifi_connected else "监听中",
+            fg=self.SUCCESS if wifi_connected else self.ACCENT,
+        )
 
-        if snap["ble_connected"]:
-            ble_dev = snap["ble_device_name"] or "iPhone"
-            self.ble_label.configure(text=f"蓝牙 BLE：已连接 {ble_dev}", fg=self.SUCCESS)
+        if ble_connected:
+            self.ble_label.configure(text="已连接", fg=self.SUCCESS)
         elif snap["ble_advertising"]:
-            self.ble_label.configure(text="蓝牙 BLE：广播中（手机可蓝牙直连）", fg=self.ACCENT)
+            self.ble_label.configure(text="广播中", fg=self.ACCENT)
         else:
-            self.ble_label.configure(
-                text=f"蓝牙 BLE：{snap['ble_status_text']}",
-                fg=self.TEXT_SECONDARY,
-            )
+            self.ble_label.configure(text=snap["ble_status_text"], fg=self.TEXT_SECONDARY)
 
-        if snap["wifi_connected"] and snap["ble_connected"]:
-            dev = snap["device_name"] or snap["ble_device_name"] or "手机"
-            ip = snap["client_ip"]
-            self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS)
-            self.status_text.configure(text="Wi-Fi + 蓝牙")
-            self.client_label.configure(
-                text=f"当前手机：{dev}（Wi-Fi {ip} + 蓝牙 BLE）",
-                fg=self.SUCCESS,
-            )
-            tray_tip = f"无线触控板 · 已连接 {dev} (Wi-Fi + 蓝牙)"
-        elif snap["wifi_connected"]:
+        if wifi_connected:
             dev = snap["device_name"] or "手机"
             ip = snap["client_ip"]
-            self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS)
-            self.status_text.configure(text="Wi-Fi 已连接")
-            self.client_label.configure(
-                text=f"当前手机：{dev}（Wi-Fi · {ip}）",
-                fg=self.SUCCESS,
-            )
-            tray_tip = f"无线触控板 · Wi-Fi 已连接 {dev} ({ip})"
-        elif snap["ble_connected"]:
+            detail = f"Wi-Fi · {ip}"
+            if ble_connected:
+                detail += "  +  蓝牙 BLE"
+                tray_tip = f"无线触控板 · 已连接 {dev} (Wi-Fi + 蓝牙)"
+            else:
+                tray_tip = f"无线触控板 · Wi-Fi 已连接 {dev} ({ip})"
+        elif ble_connected:
             dev = snap["ble_device_name"] or "iPhone"
-            self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS)
-            self.status_text.configure(text="蓝牙已连接")
-            self.client_label.configure(
-                text=f"当前手机：{dev}（蓝牙 BLE 直连）",
-                fg=self.SUCCESS,
-            )
+            detail = "蓝牙 BLE 直连"
             tray_tip = f"无线触控板 · 蓝牙已连接 {dev}"
         else:
-            self.status_dot.itemconfig(self.dot_id, fill=self.WARNING)
-            self.status_text.configure(text="等待连接")
-            self.client_label.configure(
-                text="当前手机：未连接（支持同一 Wi-Fi 或蓝牙直连）",
-                fg=self.TEXT_PRIMARY,
-            )
+            dev = "未连接"
+            detail = "在手机上选择这台电脑，或手动输入上方 IP。"
             tray_tip = f"无线触控板接收端 · {self._primary_ip} / 蓝牙待命"
+
+        connected = wifi_connected or ble_connected
+        self.status_dot.itemconfig(self.dot_id, fill=self.SUCCESS if connected else self.WARNING)
+        self.status_text.configure(text="已连接" if connected else "等待连接")
+        self.client_label.configure(text=dev)
+        self.client_detail_label.configure(text=detail)
 
         if self._tray is not None and tray_tip != self._last_tray_tip:
             self._last_tray_tip = tray_tip
             self._tray.update_tooltip(tray_tip)
 
-        drag_text = "左键按住/拖拽中" if snap["left_down"] else "正常"
-        drag_color = self.WARNING if snap["left_down"] else self.TEXT_SECONDARY
+        held_buttons = []
+        if snap["left_down"]:
+            held_buttons.append("左键")
+        if snap["right_down"]:
+            held_buttons.append("右键")
+        key_state = f"{'、'.join(held_buttons)}按住" if held_buttons else "按键正常"
         self.state_label.configure(
-            text=f"按键状态：{drag_text}   |   累计指令：{snap['packet_count']}",
-            fg=drag_color,
+            text=f"{key_state}  ·  累计 {snap['packet_count']:,} 条指令",
+            fg=self.WARNING if held_buttons else self.TEXT_SECONDARY,
         )
-        self.udp_count_label.configure(text=str(snap["udp_move_count"]))
-        self.tcp_count_label.configure(text=str(snap["tcp_click_count"]))
+        self.udp_count_label.configure(text=f"{snap['udp_move_count']:,}")
+        self.tcp_count_label.configure(text=f"{snap['tcp_click_count']:,}")
 
         if snap["send_fail_count"] > 0:
             err_code = snap["last_send_error"]
-            hint = "（权限不足/管理员窗口拦截）" if err_code == 5 else f"（错误码 {err_code}）"
-            self.inject_warn_label.configure(
-                text=f"⚠ 光标注入失败 {snap['send_fail_count']} 次{hint}"
-            )
-        else:
-            self.inject_warn_label.configure(text="")
+            hint = "（权限不足或目标窗口权限较高）" if err_code == 5 else f"（错误码 {err_code}）"
+            self.inject_warn_label.configure(text=f"输入注入失败 {snap['send_fail_count']:,} 次{hint}")
+            if not self.inject_warn_label.winfo_manager():
+                self.inject_warn_label.pack(anchor="w", pady=(5, 0))
+        elif self.inject_warn_label.winfo_manager():
+            self.inject_warn_label.pack_forget()
 
         # 刷新日志队列
         while True:
