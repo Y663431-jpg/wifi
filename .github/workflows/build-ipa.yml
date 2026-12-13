@@ -36,6 +36,11 @@ jobs:
             exit 1
           fi
 
+      - name: Test reconnect selection
+        run: |
+          swiftc ios/WifiTouchMouse/Models/DiscoveredHost.swift ios/WifiTouchMouse/Networking/ReconnectTarget.swift tests/reconnect/main.swift -o "$RUNNER_TEMP/test-reconnect"
+          "$RUNNER_TEMP/test-reconnect"
+
       - name: Install XcodeGen
         timeout-minutes: 5
         env:

@@ -10,6 +10,8 @@ final class LanDiscoveryService: ObservableObject {
     private let discoverMagic = "DISCOVER_WIFI_MOUSE"
     private var scanTask: Task<Void, Never>?
 
+    var onResults: (([DiscoveredHost]) -> Void)?
+
     func startScan() {
         scanTask?.cancel()
         isScanning = true
@@ -22,7 +24,7 @@ final class LanDiscoveryService: ObservableObject {
             guard !Task.isCancelled else { return }
 
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 var merged = Dictionary(uniqueKeysWithValues: self.hosts.map { ($0.ip, $0) })
                 for host in found {
                     merged[host.ip] = host
@@ -34,6 +36,7 @@ final class LanDiscoveryService: ObservableObject {
                     self.hosts = merged.values.sorted { $0.hostname.localizedCaseInsensitiveCompare($1.hostname) == .orderedAscending }
                 }
                 self.isScanning = false
+                self.onResults?(found)
             }
         }
     }
@@ -153,29 +156,18 @@ final class LanDiscoveryService: ObservableObject {
     }
 
     private nonisolated static func parseDiscoveryReply(data: Data, senderAddr: sockaddr_in) -> DiscoveredHost? {
-        if let decoded = try? JSONDecoder().decode(DiscoveredHost.self, from: data), !decoded.ip.isEmpty {
-            return decoded
-        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["service"] as? String == "WIFI_TOUCH_MOUSE",
+              let hostname = json["hostname"] as? String, !hostname.isEmpty,
+              let udp = UInt16(exactly: json["udp_port"] as? Int ?? 50000), udp > 0,
+              let tcp = UInt16(exactly: json["tcp_port"] as? Int ?? 50001), tcp > 0
+        else { return nil }
 
-        // 若回复 JSON 缺少 ip 字段，则回退使用实际来源 IP
-        guard
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            (json["service"] as? String) == "WIFI_TOUCH_MOUSE" || json["hostname"] != nil
-        else {
-            return nil
-        }
-
-        var addrCopy = senderAddr.sin_addr
-        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        guard inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil else {
-            return nil
-        }
-
-        let fallbackIP = String(cString: ipBuf)
-        let hostname = (json["hostname"] as? String) ?? "Windows PC"
-        let udpPort = UInt16((json["udp_port"] as? Int) ?? 50000)
-        let tcpPort = UInt16((json["tcp_port"] as? Int) ?? 50001)
-        return DiscoveredHost(hostname: hostname, ip: fallbackIP, udpPort: udpPort, tcpPort: tcpPort)
+        // 以实际回复的网卡为准，避免多网卡电脑返回虚拟地址。
+        var addr = senderAddr.sin_addr
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+        return DiscoveredHost(hostname: hostname, ip: String(cString: buf), udpPort: udp, tcpPort: tcp)
     }
 
     /// 收集 255.255.255.255 以及本机 Wi-Fi 子网的定向广播地址，提升不同路由器兼容性。

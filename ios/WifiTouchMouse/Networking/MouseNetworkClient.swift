@@ -66,8 +66,13 @@ final class MouseNetworkClient: ObservableObject {
     private var heartbeatTask: Task<Void, Never>?
     private var tcpReceiveBuffer = Data()
     private var userInitiatedDisconnect = false
-    private var activeUDPPort: UInt16 = 50000
-    private var activeTCPPort: UInt16 = 50001
+    private weak var discovery: LanDiscoveryService?
+    private var retryTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var retryDelay: UInt64 = 1
+    private var foreground = false
+    private var missedReplies = 0
+    private(set) var isAutoConnecting = false
     private var connectionToken = UUID()
     private let textSubmission = RemoteTextSubmission()
 
@@ -87,7 +92,8 @@ final class MouseNetworkClient: ObservableObject {
         ip rawIP: String,
         displayName: String = "",
         udpPort: UInt16 = 50000,
-        tcpPort: UInt16 = 50001
+        tcpPort: UInt16 = 50001,
+        automatic: Bool = false
     ) {
         let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ip.isEmpty else {
@@ -101,10 +107,12 @@ final class MouseNetworkClient: ObservableObject {
             return
         }
 
+        cancelRetry()
+        releaseHeldButtonsIfNeeded()
         teardownConnections(resetUserFlag: false)
         userInitiatedDisconnect = false
-        activeUDPPort = udpPort
-        activeTCPPort = tcpPort
+        isAutoConnecting = automatic
+        if !automatic { retryDelay = 1 }
 
         let token = UUID()
         connectionToken = token
@@ -113,11 +121,6 @@ final class MouseNetworkClient: ObservableObject {
         connectedHostIP = ip
         connectedHostName = resolvedName
         connectionState = .connecting(host: ip)
-
-        UserDefaults.standard.set(ip, forKey: Self.lastIPStorageKey)
-        if !resolvedName.isEmpty {
-            UserDefaults.standard.set(resolvedName, forKey: Self.lastNameStorageKey)
-        }
 
         let endpointHost = NWEndpoint.Host(ip)
 
@@ -148,9 +151,17 @@ final class MouseNetworkClient: ObservableObject {
         }
 
         tcpConn.start(queue: networkQueue)
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            guard let self, self.connectionToken == token else { return }
+            self.connectionLost("等待电脑响应超时")
+        }
     }
 
     func disconnect(userInitiated: Bool = true) {
+        cancelRetry()
+        if !userInitiated { foreground = false }
+        isAutoConnecting = false
         if userInitiated {
             userInitiatedDisconnect = true
         }
@@ -159,26 +170,57 @@ final class MouseNetworkClient: ObservableObject {
         connectionState = .disconnected
     }
 
-    /// 切回前台时自动重连上次电脑
-    func reconnectIfNeeded() {
-        guard !userInitiatedDisconnect else { return }
-        switch connectionState {
-        case .connected, .connecting:
+    func activateWiFi(_ service: LanDiscoveryService) {
+        foreground = true
+        discovery = service
+        service.onResults = { [weak self] hosts in self?.resumeConnection(hosts) }
+        cancelRetry()
+        retryDelay = 1
+        service.startScan()
+    }
+
+    // 只使用本轮结果。广播受限时可回退到旧 IP，握手仍须核对电脑名。
+    private func resumeConnection(_ hosts: [DiscoveredHost]) {
+        guard foreground, !userInitiatedDisconnect, tcpConnection == nil,
+              !lastSavedIP.isEmpty else { return }
+        guard let target = ReconnectTarget.choose(hosts, ip: lastSavedIP, name: lastSavedHostName) else {
+            connectionState = .disconnected
+            scheduleRetry()
             return
-        case .disconnected, .failed:
-            let savedIP = lastSavedIP
-            guard !savedIP.isEmpty else { return }
-            connect(
-                ip: savedIP,
-                displayName: lastSavedHostName,
-                udpPort: activeUDPPort,
-                tcpPort: activeTCPPort
-            )
         }
+        connect(ip: target.ip, displayName: target.hostname, udpPort: target.udpPort,
+                tcpPort: target.tcpPort, automatic: true)
+    }
+
+    private func cancelRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+    }
+
+    private func scheduleRetry() {
+        guard foreground, !userInitiatedDisconnect, !lastSavedIP.isEmpty, retryTask == nil else { return }
+        let delay = retryDelay
+        retryDelay = min(15, delay * 2)
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
+            guard let self, self.foreground, !self.userInitiatedDisconnect, self.tcpConnection == nil else { return }
+            self.retryTask = nil
+            self.discovery?.startScan()
+        }
+    }
+
+    private func connectionLost(_ reason: String) {
+        let shouldRetry = isAutoConnecting || connectionState.isConnected
+        clearLocalButtonStatesOnDisconnect()
+        teardownConnections(resetUserFlag: false)
+        connectionState = .failed(reason)
+        if shouldRetry { scheduleRetry() }
     }
 
     /// App 进入后台、非活跃状态或断开前，自动释放已按住的按键防止卡键
     func handleSceneBackgroundOrInactive() {
+        foreground = false
+        cancelRetry()
         releaseHeldButtonsIfNeeded()
     }
 
@@ -217,7 +259,7 @@ final class MouseNetworkClient: ObservableObject {
     }
 
     private func sendUDPString(_ text: String, on conn: NWConnection) {
-        guard let data = text.data(using: .utf8) else { return }
+        guard connectionState.isConnected, let data = text.data(using: .utf8) else { return }
         conn.send(content: data, completion: .contentProcessed { _ in })
     }
 
@@ -357,7 +399,7 @@ final class MouseNetworkClient: ObservableObject {
         extra: [String: String] = [:],
         onFailure: (@MainActor () -> Void)? = nil
     ) {
-        guard let tcpConn = tcpConnection else {
+        guard connectionState.isConnected, let tcpConn = tcpConnection else {
             onFailure?()
             return
         }
@@ -382,26 +424,17 @@ final class MouseNetworkClient: ObservableObject {
     private func handleTCPStateChange(_ state: NWConnection.State, ip: String, displayName: String) {
         switch state {
         case .ready:
-            connectionState = .connected(host: ip, displayName: displayName)
-            sendTCPCommand("hello", extra: ["device": UIDevice.current.name])
             startTCPReceiveLoop(token: connectionToken)
-            startHeartbeat(token: connectionToken)
-            refreshMagnifierStatus()
-
         case .waiting(let error):
-            connectionState = .connecting(host: ip)
-            if case .posix(let code) = error, code == .ECONNREFUSED {
-                connectionState = .failed("电脑未启动服务 (\(ip))")
+            if connectionState.isConnected {
+                connectionLost(shortErrorDescription(error))
+            } else if case .posix(.ECONNREFUSED) = error {
+                connectionLost(shortErrorDescription(error))
             }
-
         case .failed(let error):
-            clearLocalButtonStatesOnDisconnect()
-            teardownConnections(resetUserFlag: false)
-            connectionState = .failed("连接失败：\(shortErrorDescription(error))")
-
+            connectionLost("连接失败：\(shortErrorDescription(error))")
         case .cancelled:
-            clearLocalButtonStatesOnDisconnect()
-
+            connectionLost("连接已取消")
         default:
             break
         }
@@ -417,12 +450,9 @@ final class MouseNetworkClient: ObservableObject {
                     self.consumeIncomingTCPData(data)
                 }
 
+                guard self.connectionToken == token else { return }
                 if isComplete || error != nil {
-                    self.clearLocalButtonStatesOnDisconnect()
-                    self.teardownConnections(resetUserFlag: false)
-                    if !self.userInitiatedDisconnect {
-                        self.connectionState = .disconnected
-                    }
+                    self.connectionLost("电脑连接已断开")
                     return
                 }
 
@@ -445,16 +475,30 @@ final class MouseNetworkClient: ObservableObject {
 
             switch cmd {
             case "welcome":
+                guard !connectionState.isConnected,
+                      let hostname = obj["hostname"] as? String, !hostname.isEmpty else { continue }
+                if isAutoConnecting && !lastSavedHostName.isEmpty &&
+                    hostname.caseInsensitiveCompare(lastSavedHostName) != .orderedSame {
+                    connectionLost("电脑名称不匹配，请重新选择")
+                    return
+                }
+                timeoutTask?.cancel()
+                timeoutTask = nil
+                retryDelay = 1
+                isAutoConnecting = false
+                missedReplies = 0
+                connectedHostName = hostname
+                UserDefaults.standard.set(connectedHostIP, forKey: Self.lastIPStorageKey)
+                UserDefaults.standard.set(hostname, forKey: Self.lastNameStorageKey)
                 supportsKeyboardCommands = obj["keyboard_input"] as? Bool == true
                 supportsTextEnter = obj["text_enter"] as? Bool == true
                 isMagnifierActive = obj["zoom_active"] as? Bool == true
-                if let hostname = obj["hostname"] as? String, !hostname.isEmpty {
-                    connectedHostName = hostname
-                    UserDefaults.standard.set(hostname, forKey: Self.lastNameStorageKey)
-                    if case .connected(let ip, _) = connectionState {
-                        connectionState = .connected(host: ip, displayName: hostname)
-                    }
-                }
+                connectionState = .connected(host: connectedHostIP, displayName: hostname)
+                sendTCPCommand("hello", extra: ["device": UIDevice.current.name])
+                startHeartbeat(token: connectionToken)
+                refreshMagnifierStatus()
+            case "pong":
+                missedReplies = 0
             case "zoom_status":
                 isMagnifierActive = (obj["active"] as? Bool)
                     ?? ((obj["actual_level"] as? Double ?? 1) > 1.01)
@@ -483,6 +527,12 @@ final class MouseNetworkClient: ObservableObject {
                 guard !Task.isCancelled else { break }
                 await MainActor.run { [weak self] in
                     guard let self, self.connectionToken == token, self.connectionState.isConnected else { return }
+                    guard self.foreground else { return }
+                    if self.missedReplies >= 2 {
+                        self.connectionLost("电脑没有响应")
+                        return
+                    }
+                    self.missedReplies += 1
                     self.sendTCPCommand("ping")
                 }
             }
@@ -500,6 +550,8 @@ final class MouseNetworkClient: ObservableObject {
         supportsTextEnter = false
         isMagnifierActive = false
         textSubmission.connectionLost()
+        timeoutTask?.cancel()
+        timeoutTask = nil
         connectionToken = UUID()
         heartbeatTask?.cancel()
         heartbeatTask = nil

@@ -176,6 +176,7 @@ struct ContentView: View {
             case .inactive, .background:
                 UIApplication.shared.isIdleTimerDisabled = false
                 touchGlowNormalized = nil
+                discovery.stopScan()
                 client.handleSceneBackgroundOrInactive()
                 bleClient.handleSceneBackgroundOrInactive()
             @unknown default:
@@ -188,7 +189,7 @@ struct ContentView: View {
         .onChange(of: activeConnectionState) { oldState, newState in
             if newState.isConnected && !oldState.isConnected {
                 HapticManager.shared.notifyConnected()
-            } else if case .failed = newState {
+            } else if case .failed = newState, transportMode != .wifi || !client.isAutoConnecting {
                 if case .failed = oldState {
                     // 同状态文案刷新不重复报警震动
                 } else {
@@ -922,8 +923,7 @@ struct ContentView: View {
     private func activateCurrentTransport() {
         switch transportMode {
         case .wifi:
-            discovery.startScan()
-            client.reconnectIfNeeded()
+            client.activateWiFi(discovery)
         case .bluetooth:
             discovery.stopScan()
             bleClient.activateAndScan(autoReconnect: true)
@@ -937,8 +937,7 @@ struct ContentView: View {
         if mode == .wifi {
             bleClient.disconnect(userInitiated: false)
             transportModeRaw = mode.rawValue
-            discovery.startScan()
-            client.reconnectIfNeeded()
+            client.activateWiFi(discovery)
         } else {
             discovery.stopScan()
             client.disconnect(userInitiated: false)
