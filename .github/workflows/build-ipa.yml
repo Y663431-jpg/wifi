@@ -43,9 +43,13 @@ jobs:
 
       - name: Install XcodeGen
         timeout-minutes: 5
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: command -v xcodegen >/dev/null || brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-pkg"
+            chmod +x "$RUNNER_TEMP/xcodegen-pkg/xcodegen/bin/xcodegen"
+            echo "$RUNNER_TEMP/xcodegen-pkg/xcodegen/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Generate Xcode project
         working-directory: ios
