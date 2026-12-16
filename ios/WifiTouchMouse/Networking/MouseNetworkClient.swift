@@ -64,6 +64,12 @@ final class MouseNetworkClient: ObservableObject {
     private var udpConnection: NWConnection?
     private var tcpConnection: NWConnection?
     private var heartbeatTask: Task<Void, Never>?
+    let screen = ScreenTransfer()
+    func screenCommand(_ cmd: String, _ fields: [String:String]) {
+        sendTCPCommand(cmd, extra:fields) { [weak self] in
+            if self?.screen.working == true { self?.screen.fail("无法发送截图请求") }
+        }
+    }
     private var tcpReceiveBuffer = Data()
     private var userInitiatedDisconnect = false
     private weak var discovery: LanDiscoveryService?
@@ -463,6 +469,10 @@ final class MouseNetworkClient: ObservableObject {
 
     private func consumeIncomingTCPData(_ chunk: Data) {
         tcpReceiveBuffer.append(chunk)
+        if tcpReceiveBuffer.count > 262144 {
+            connectionLost("电脑数据异常")
+            return
+        }
         while let newlineIdx = tcpReceiveBuffer.firstIndex(of: 0x0A) {
             let lineData = tcpReceiveBuffer.subdata(in: tcpReceiveBuffer.startIndex..<newlineIdx)
             tcpReceiveBuffer.removeSubrange(tcpReceiveBuffer.startIndex...newlineIdx)
@@ -474,6 +484,8 @@ final class MouseNetworkClient: ObservableObject {
             }
 
             switch cmd {
+            case "screen_challenge", "screen_error", "screen_data", "screen_done":
+                screen.receive(cmd,obj)
             case "welcome":
                 guard !connectionState.isConnected,
                       let hostname = obj["hostname"] as? String, !hostname.isEmpty else { continue }
@@ -490,6 +502,7 @@ final class MouseNetworkClient: ObservableObject {
                 connectedHostName = hostname
                 UserDefaults.standard.set(connectedHostIP, forKey: Self.lastIPStorageKey)
                 UserDefaults.standard.set(hostname, forKey: Self.lastNameStorageKey)
+                screen.available = obj["screen_v1"] as? Bool == true
                 supportsKeyboardCommands = obj["keyboard_input"] as? Bool == true
                 supportsTextEnter = obj["text_enter"] as? Bool == true
                 isMagnifierActive = obj["zoom_active"] as? Bool == true
@@ -549,6 +562,7 @@ final class MouseNetworkClient: ObservableObject {
         supportsKeyboardCommands = false
         supportsTextEnter = false
         isMagnifierActive = false
+        screen.disconnected()
         textSubmission.connectionLost()
         timeoutTask?.cancel()
         timeoutTask = nil
