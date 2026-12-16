@@ -26,6 +26,8 @@
 	<string>无线触控板需要访问蓝牙，用于通过低功耗蓝牙直接连接 Windows 电脑并控制鼠标。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>无线触控板需要访问蓝牙，用于与 Windows 电脑建立低功耗蓝牙触控板连接。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>仅在你点击保存时，将电脑截图添加到相册。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>无线触控板需要访问本地网络，用于自动发现并连接同一 Wi-Fi 下的 Windows 电脑以控制鼠标。</string>
 	<key>UIApplicationSceneManifest</key>
