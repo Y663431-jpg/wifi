@@ -6,37 +6,36 @@ import Photos
 final class ScreenTransfer: ObservableObject {
     @Published var image: UIImage?
     @Published var message = ""
-    @Published var needsCode = false
     @Published var working = false
     var available = false
+
     private var request = ""
-    private var secret: SharedSecret?
+    private var privateKey: Curve25519.KeyAgreement.PrivateKey?
     private var key: SymmetricKey?
     private var bytes = Data()
     private var timer: Task<Void, Never>?
 
     func disconnected() {
         available = false
-        key = nil
         if working { fail("电脑连接已断开") }
     }
 
     func cancel() {
         timer?.cancel()
+        timer = nil
         request = ""
-        secret = nil
         privateKey = nil
+        key = nil
         bytes = Data()
         working = false
-        needsCode = false
         image = nil
         message = ""
     }
 
     func fail(_ text: String) {
         cancel()
-        key = nil
         message = text
+        HapticManager.shared.notifyFailed()
     }
 
     private func timeout(_ seconds: UInt64) {
@@ -55,66 +54,69 @@ final class ScreenTransfer: ObservableObject {
         }
         request = UUID().uuidString
         working = true
-        if key != nil { take(client); return }
         let pair = Curve25519.KeyAgreement.PrivateKey()
         privateKey = pair
-        timeout(12)
-        client.screenCommand("screen_pair", ["id":request, "key":pair.publicKey.rawRepresentation.base64EncodedString()])
-    }
-
-    private var privateKey: Curve25519.KeyAgreement.PrivateKey?
-
-    func confirm(_ code: String, client: MouseNetworkClient) {
-        guard needsCode, let secret, code.utf8.count == 6 else { return }
-        let material = secret.withUnsafeBytes { Data($0) } + Data(code.utf8)
-        key = SymmetricKey(data: SHA256.hash(data: material))
-        self.secret = nil
-        needsCode = false
-        take(client)
-    }
-
-    private func take(_ client: MouseNetworkClient) {
-        guard let key else { return }
-        let proof = HMAC<SHA256>.authenticationCode(for: Data(request.utf8), using: key)
         timeout(20)
-        client.screenCommand("screen_take", ["id":request, "proof":Data(proof).base64EncodedString()])
+        client.screenCommand(
+            "screen_grab",
+            ["id": request, "key": pair.publicKey.rawRepresentation.base64EncodedString()]
+        )
     }
 
     func receive(_ cmd: String, _ obj: [String: Any]) {
         guard working, obj["id"] as? String == request else { return }
         do {
             switch cmd {
-            case "screen_challenge":
+            case "screen_key":
                 guard let privateKey, let raw = Data(base64Encoded: obj["key"] as? String ?? "") else {
-                    fail("无法配对"); return
+                    fail("无法建立加密截图通道")
+                    return
                 }
                 let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw)
-                secret = try privateKey.sharedSecretFromKeyAgreement(with: peer)
+                let shared = try privateKey.sharedSecretFromKeyAgreement(with: peer)
+                let material = shared.withUnsafeBytes { Data($0) } + Data(request.utf8)
+                key = SymmetricKey(data: SHA256.hash(data: material))
                 self.privateKey = nil
-                needsCode = true
-                timeout(90)
             case "screen_data":
-                guard key != nil, let chunk = Data(base64Encoded: obj["data"] as? String ?? ""),
-                      chunk.count <= 24576, bytes.count + chunk.count <= 12 * 1024 * 1024 + 28 else {
-                    fail("截图数据无效或过大"); return
+                guard key != nil,
+                      let chunk = Data(base64Encoded: obj["data"] as? String ?? ""),
+                      chunk.count <= 24576,
+                      bytes.count + chunk.count <= 12 * 1024 * 1024 + 28 else {
+                    fail("截图数据无效或过大")
+                    return
                 }
                 bytes.append(chunk)
             case "screen_done":
-                guard let key else { fail("请重新配对"); return }
+                guard let key else {
+                    fail("截图校验失败，请重试")
+                    return
+                }
                 let box = try AES.GCM.SealedBox(combined: bytes)
                 let plain = try AES.GCM.open(box, using: key, authenticating: Data(request.utf8))
-                guard let result = UIImage(data: plain) else { fail("截图解码失败"); return }
+                guard let result = UIImage(data: plain) else {
+                    fail("截图解码失败")
+                    return
+                }
                 cancel()
                 image = result
+                HapticManager.shared.actionTap()
             case "screen_error":
                 switch obj["reason"] as? String {
-                case "pair": fail("验证码错误或已过期，请重试")
-                case "busy": fail("请稍候再试")
-                default: fail("无法截取主屏幕，请检查电脑是否已解锁")
+                case "busy":
+                    fail("操作太快了，请稍候再试")
+                case "unavailable":
+                    fail("电脑端未启用截图组件，请更新电脑接收端")
+                case "upgrade":
+                    fail("请更新手机与电脑接收端至最新版本")
+                default:
+                    fail("无法截取主屏幕，请检查电脑是否已解锁")
                 }
-            default: break
+            default:
+                break
             }
-        } catch { fail("截图验证失败，请重新配对") }
+        } catch {
+            fail("截图解密失败，请重试")
+        }
     }
 }
 
@@ -122,7 +124,6 @@ struct ComputerScreenSheet: View {
     @ObservedObject var transfer: ScreenTransfer
     let client: MouseNetworkClient
     @Environment(\.dismiss) private var dismiss
-    @State private var code = ""
     @State private var sharing = false
     @State private var saving = false
     @State private var saved = false
@@ -131,91 +132,210 @@ struct ComputerScreenSheet: View {
     @GestureState private var pinch: CGFloat = 1
     @State private var cropping = false
     @State private var selection: CGRect = .zero
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
+            VStack(spacing: 16) {
                 if let image = transfer.image {
                     preview(image)
-                    Text("\(Int(image.size.width)) × \(Int(image.size.height))").font(.subheadline.monospacedDigit())
-                    Text(cropping ? "拖动选择保留的区域" : "双指缩放 · 双击还原").font(.footnote).foregroundStyle(.secondary)
-                    HStack(spacing: 16) {
-                        Button { save(image) } label: {
-                            Label(saved ? "已保存" : "保存到相册", systemImage: saved ? "checkmark" : "square.and.arrow.down")
-                        }.buttonStyle(.borderedProminent).disabled(saving || saved)
-                        Button { sharing = true } label: { Label("分享", systemImage: "square.and.arrow.up") }
-                            .buttonStyle(.bordered)
-                    }.controlSize(.large).disabled(cropping).padding(.bottom,24)
-                    .sheet(isPresented:$sharing) { ScreenShare(image:image) }
-                } else if transfer.needsCode {
-                    Image(systemName:"desktopcomputer").font(.largeTitle)
-                    Text("输入电脑显示的六位截图验证码").font(.headline)
-                    TextField("验证码",text:$code).keyboardType(.numberPad)
-                        .textFieldStyle(.roundedBorder).multilineTextAlignment(.center)
-                        .font(.title.monospacedDigit()).frame(maxWidth:230)
-                        .onChange(of:code) { _, value in code = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6)) }
-                    Button("配对并截图") { transfer.confirm(code,client:client); code = "" }
-                        .buttonStyle(.borderedProminent).disabled(code.count != 6)
+                    Text("\(Int(image.size.width)) × \(Int(image.size.height))")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text(cropping ? "拖动选择保留的区域" : "双指缩放 · 双击还原")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    actionBar(for: image)
+                        .disabled(cropping)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 20)
+                        .sheet(isPresented: $sharing) {
+                            ScreenShare(image: image)
+                        }
                 } else if transfer.working {
-                    ProgressView("正在请求电脑截图…")
+                    Spacer()
+                    ProgressView("正在截取电脑主屏幕…")
+                        .controlSize(.large)
+                    Spacer()
                 } else if !transfer.message.isEmpty {
-                    Text(transfer.message).multilineTextAlignment(.center).padding()
-                    Button("重试") { code = ""; transfer.begin(client) }.buttonStyle(.bordered)
+                    Spacer()
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 36, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(transfer.message)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 24)
+                    Button("重试") {
+                        HapticManager.shared.actionTap()
+                        retake()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
                 }
             }
-            .navigationTitle("截图预览").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("电脑截图")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement:.cancellationAction) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button(cropping ? "取消" : "关闭") {
-                        if cropping { cropping = false } else { dismiss() }
+                        HapticManager.shared.actionTap()
+                        if cropping {
+                            cropping = false
+                        } else {
+                            dismiss()
+                        }
                     }
                 }
-                ToolbarItem(placement:.primaryAction) {
+                ToolbarItem(placement: .primaryAction) {
                     if let image = transfer.image {
                         Button(cropping ? "完成" : "裁剪") {
-                            if cropping { crop(image) } else { selection = .zero; zoom = 1; cropping = true }
-                        }.disabled(saving || (cropping && selection.isEmpty))
+                            HapticManager.shared.actionTap()
+                            if cropping {
+                                crop(image)
+                            } else {
+                                selection = .zero
+                                zoom = 1
+                                cropping = true
+                            }
+                        }
+                        .disabled(saving || (cropping && selection.isEmpty))
                     }
                 }
             }
-            .alert("未能保存，请检查相册写入权限", isPresented:$saveError) { Button("好",role:.cancel) {} }
+            .alert("未能保存，请检查相册写入权限", isPresented: $saveError) {
+                Button("好", role: .cancel) {}
+            }
         }
-        .onAppear { if !transfer.working && transfer.image == nil && transfer.message.isEmpty { transfer.begin(client) } }
+        .onAppear {
+            if !transfer.working && transfer.image == nil && transfer.message.isEmpty {
+                transfer.begin(client)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actionBar(for image: UIImage) -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 12) {
+                    Button {
+                        HapticManager.shared.actionTap()
+                        retake()
+                    } label: {
+                        Label("重截", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.glass)
+
+                    Button {
+                        HapticManager.shared.actionTap()
+                        save(image)
+                    } label: {
+                        Label(saved ? "已保存" : "保存相册", systemImage: saved ? "checkmark" : "square.and.arrow.down")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(saving || saved)
+
+                    Button {
+                        HapticManager.shared.actionTap()
+                        sharing = true
+                    } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.glass)
+                }
+                .controlSize(.large)
+            }
+        } else {
+            HStack(spacing: 12) {
+                Button {
+                    HapticManager.shared.actionTap()
+                    retake()
+                } label: {
+                    Label("重截", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    HapticManager.shared.actionTap()
+                    save(image)
+                } label: {
+                    Label(saved ? "已保存" : "保存相册", systemImage: saved ? "checkmark" : "square.and.arrow.down")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving || saved)
+
+                Button {
+                    HapticManager.shared.actionTap()
+                    sharing = true
+                } label: {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.large)
+        }
+    }
+
+    private func retake() {
+        saved = false
+        saving = false
+        cropping = false
+        selection = .zero
+        zoom = 1
+        transfer.begin(client)
     }
 
     private func preview(_ image: UIImage) -> some View {
         GeometryReader { geo in
-            let scale = min(geo.size.width/image.size.width, geo.size.height/image.size.height)
+            let scale = min(geo.size.width / max(1, image.size.width), geo.size.height / max(1, image.size.height))
             let w = image.size.width * scale
             let h = image.size.height * scale
-            let z = min(6,max(1,zoom*pinch))
+            let z = min(6, max(1, zoom * pinch))
             if cropping {
-                Image(uiImage:image).resizable().frame(width:w,height:h)
-                    .overlay(alignment:.topLeading) {
-                        Rectangle().stroke(.blue,lineWidth:2)
-                            .frame(width:w*selection.width,height:h*selection.height)
-                            .offset(x:w*selection.minX,y:h*selection.minY)
+                Image(uiImage: image)
+                    .resizable()
+                    .frame(width: w, height: h)
+                    .overlay(alignment: .topLeading) {
+                        Rectangle()
+                            .stroke(.blue, lineWidth: 2)
+                            .frame(width: w * selection.width, height: h * selection.height)
+                            .offset(x: w * selection.minX, y: h * selection.minY)
                     }
-                    .gesture(DragGesture(minimumDistance:2).onChanged { g in
-                        let box = CGRect(x:g.startLocation.x/w,y:g.startLocation.y/h,width:g.translation.width/w,height:g.translation.height/h).standardized
-                        let clipped = box.intersection(CGRect(x:0,y:0,width:1,height:1))
-                        selection = clipped.isNull ? .zero : clipped
-                    }).position(x:geo.size.width/2,y:geo.size.height/2)
+                    .gesture(
+                        DragGesture(minimumDistance: 2).onChanged { g in
+                            let box = CGRect(
+                                x: g.startLocation.x / max(1, w),
+                                y: g.startLocation.y / max(1, h),
+                                width: g.translation.width / max(1, w),
+                                height: g.translation.height / max(1, h)
+                            ).standardized
+                            let clipped = box.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                            selection = clipped.isNull ? .zero : clipped
+                        }
+                    )
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
             } else {
-                ScrollView([.horizontal,.vertical]) {
-                    Image(uiImage:image).resizable().frame(width:w*z,height:h*z)
-                        .frame(minWidth:geo.size.width,minHeight:geo.size.height)
-                        .onTapGesture(count:2) { zoom = 1 }
-                }.simultaneousGesture(MagnificationGesture().updating($pinch) { value,state,_ in state = value }
-                    .onEnded { zoom = min(6,max(1,zoom*$0)) })
+                ScrollView([.horizontal, .vertical]) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .frame(width: w * z, height: h * z)
+                        .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+                        .onTapGesture(count: 2) { zoom = 1 }
+                }
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .updating($pinch) { value, state, _ in state = value }
+                        .onEnded { zoom = min(6, max(1, zoom * $0)) }
+                )
             }
         }
     }
 
     private func crop(_ image: UIImage) {
         guard let cg = image.cgImage else { return }
-        let rect = selection.applying(CGAffineTransform(scaleX:CGFloat(cg.width),y:CGFloat(cg.height))).integral
-        if let part = cg.cropping(to:rect) {
-            transfer.image = UIImage(cgImage:part)
+        let rect = selection.applying(CGAffineTransform(scaleX: CGFloat(cg.width), y: CGFloat(cg.height))).integral
+        if let part = cg.cropping(to: rect) {
+            transfer.image = UIImage(cgImage: part)
             saved = false
             cropping = false
         }
@@ -225,14 +345,22 @@ struct ComputerScreenSheet: View {
         saving = true
         Task { @MainActor in
             defer { saving = false }
-            let permission = await PHPhotoLibrary.requestAuthorization(for:.addOnly)
-            guard permission == .authorized || permission == .limited else { saveError = true; return }
+            let permission = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard permission == .authorized || permission == .limited else {
+                saveError = true
+                HapticManager.shared.notifyFailed()
+                return
+            }
             do {
                 try await PHPhotoLibrary.shared().performChanges {
-                    _ = PHAssetChangeRequest.creationRequestForAsset(from:image)
+                    _ = PHAssetChangeRequest.creationRequestForAsset(from: image)
                 }
                 saved = true
-            } catch { saveError = true }
+                HapticManager.shared.notifyConnected()
+            } catch {
+                saveError = true
+                HapticManager.shared.notifyFailed()
+            }
         }
     }
 }
@@ -240,7 +368,7 @@ struct ComputerScreenSheet: View {
 private struct ScreenShare: UIViewControllerRepresentable {
     let image: UIImage
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems:[image],applicationActivities:nil)
+        UIActivityViewController(activityItems: [image], applicationActivities: nil)
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

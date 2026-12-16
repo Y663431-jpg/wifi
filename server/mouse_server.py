@@ -10,7 +10,11 @@ WifiTouchMouse - Windows 局域网无线触控板接收端
 - TCP 50001: 点击、按下、抬起、拖拽等可靠事件（开启 TCP_NODELAY，按行 JSON，断连自动防卡键）
 """
 
-from screen_capture import ScreenSession
+try:
+    from screen_capture import SCREEN_CAPTURE_AVAILABLE, ScreenSession
+except Exception:
+    SCREEN_CAPTURE_AVAILABLE = False
+    ScreenSession = None
 import argparse
 import asyncio
 import atexit
@@ -1315,8 +1319,7 @@ class WifiMouseServer:
         self.active_tcp_conn = None
         self._ble_text_transfers = {}
         self._ble_text_finished = deque(maxlen=64)
-        self.screen_ui = None
-        self.screen_sessions = threading.local()
+        self.screen_session = ScreenSession(log_cb=self._log) if ScreenSession is not None else None
         self.status_log = queue.Queue(maxsize=200)
         self.mouse._on_send_error = self._handle_send_error
         self.mouse._info_log_cb = self._log
@@ -1575,12 +1578,15 @@ class WifiMouseServer:
             self.connected_device_name = "iPhone"
         self._log(f"手机已连接：{client_ip}")
 
-        self.screen_sessions.session = ScreenSession()
         # 主动发送欢迎包
+        screen_ready = bool(
+            SCREEN_CAPTURE_AVAILABLE and self.screen_session is not None and not self.mouse.dry_run
+        )
         try:
             welcome = {
                 "cmd": "welcome",
-                "screen_v1": self.screen_ui is not None,
+                "screen_v1": screen_ready,
+                "screen_v2": screen_ready,
                 "hostname": self.hostname,
                 "version": APP_VERSION,
                 "keyboard_input": True,
@@ -1775,15 +1781,16 @@ class WifiMouseServer:
         self.packet_count += 1
         self.last_activity_ts = time.time()
 
-        if cmd in ("screen_pair", "screen_take"):
-            if not is_ble and conn is not None and self.screen_ui and not self.mouse.dry_run:
+        if cmd in ("screen_grab", "screen_pair", "screen_take"):
+            if not is_ble and conn is not None and self.screen_session is not None and not self.mouse.dry_run:
                 def push(data):
-                    conn.sendall((json.dumps(data) + "\n").encode())
-                if cmd == "screen_pair" and time.monotonic() - self.screen_sessions.session.last >= 2:
-                    self.screen_sessions.session.key = None
-                    self.screen_sessions.session = ScreenSession()
-                self.screen_sessions.session.handle(msg, push, self.screen_ui,
-                    lambda: self.active_tcp_conn is conn and not self._stop_event.is_set())
+                    conn.sendall((json.dumps(data) + "\n").encode("utf-8"))
+
+                self.screen_session.handle(
+                    msg,
+                    push,
+                    lambda: self.active_tcp_conn is conn and not self._stop_event.is_set(),
+                )
             return
         if cmd == "left_click":
             self.tcp_click_count += 1
@@ -2537,9 +2544,6 @@ class DarkStatusWindow:
         enable_windows_dpi_awareness()
 
         self.root = tk.Tk()
-        self.pair_requests = queue.Queue()
-        self.server.screen_ui = lambda session, code: self.pair_requests.put((session, code, self.server.active_tcp_conn))
-        self.root.after(80, self._check_screen_pin)
         self.root.withdraw()
         self.root.title("无线触控板 · Windows 接收端")
         self.root.configure(bg=self.BG)
@@ -2826,38 +2830,6 @@ class DarkStatusWindow:
             self.log_text.delete("1.0", f"{line_count - 50}.0")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
-
-    def _check_screen_pin(self):
-        if self._closing:
-            return
-        self.root.after(80, self._check_screen_pin)
-        if self.pair_requests.empty():
-            return
-        session, pin, conn = self.pair_requests.get_nowait()
-        if self.server.active_tcp_conn is not conn or not session.key:
-            return
-        popup = self.tk.Toplevel(self.root)
-        popup.title("无线触控板 · 截图配对")
-        popup.configure(bg=self.BG)
-        popup.attributes("-topmost", True)
-        popup.resizable(False, False)
-        self.tk.Label(popup, text="仅在你刚刚点击手机截图时输入此验证码", font=("Microsoft YaHei UI", 12), bg=self.BG, fg="white").pack(padx=24,pady=(22,5))
-        self.tk.Label(popup, text=pin, font=("Consolas", 32, "bold"), bg=self.BG, fg=self.ACCENT).pack()
-        self.tk.Label(popup, text="90 秒内有效 · 断开连接后需重新配对", bg=self.BG, fg=self.TEXT_SECONDARY).pack(pady=(4,20))
-        def dismiss():
-            if not session.paired:
-                session.key = None
-            popup.destroy()
-            session.closed.set()
-        popup.protocol("WM_DELETE_WINDOW", dismiss)
-        def check():
-            if not popup.winfo_exists():
-                return
-            if session.paired or session.key is None or time.monotonic() > session.deadline or self.server.active_tcp_conn is not conn:
-                dismiss()
-            else:
-                popup.after(60,check)
-        check()
 
     def _poll_status(self) -> None:
         snap = self.server.get_snapshot()

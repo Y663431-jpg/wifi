@@ -469,7 +469,7 @@ final class MouseNetworkClient: ObservableObject {
 
     private func consumeIncomingTCPData(_ chunk: Data) {
         tcpReceiveBuffer.append(chunk)
-        if tcpReceiveBuffer.count > 262144 {
+        if tcpReceiveBuffer.count > 2_097_152 {
             connectionLost("电脑数据异常")
             return
         }
@@ -484,8 +484,8 @@ final class MouseNetworkClient: ObservableObject {
             }
 
             switch cmd {
-            case "screen_challenge", "screen_error", "screen_data", "screen_done":
-                screen.receive(cmd,obj)
+            case "screen_key", "screen_challenge", "screen_error", "screen_data", "screen_done":
+                screen.receive(cmd, obj)
             case "welcome":
                 guard !connectionState.isConnected,
                       let hostname = obj["hostname"] as? String, !hostname.isEmpty else { continue }
@@ -502,7 +502,7 @@ final class MouseNetworkClient: ObservableObject {
                 connectedHostName = hostname
                 UserDefaults.standard.set(connectedHostIP, forKey: Self.lastIPStorageKey)
                 UserDefaults.standard.set(hostname, forKey: Self.lastNameStorageKey)
-                screen.available = obj["screen_v1"] as? Bool == true
+                screen.available = (obj["screen_v2"] as? Bool == true) || (obj["screen_v1"] as? Bool == true)
                 supportsKeyboardCommands = obj["keyboard_input"] as? Bool == true
                 supportsTextEnter = obj["text_enter"] as? Bool == true
                 isMagnifierActive = obj["zoom_active"] as? Bool == true

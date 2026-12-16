@@ -1,81 +1,117 @@
-"""One authenticated primary-display snapshot per foreground phone request."""
+"""One-click encrypted primary-display snapshot per Wi-Fi phone request."""
 import base64
 import hashlib
-import hmac
 import io
 import os
-import secrets
 import threading
 import time
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PIL import ImageGrab
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+        X25519PrivateKey,
+        X25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from PIL import ImageGrab
+
+    SCREEN_CAPTURE_AVAILABLE = True
+except Exception:
+    X25519PrivateKey = None
+    X25519PublicKey = None
+    AESGCM = None
+    ImageGrab = None
+    SCREEN_CAPTURE_AVAILABLE = False
+
+MAX_SCREENSHOT_BYTES = 12 * 1024 * 1024
+CHUNK_BYTES = 24576
+
 
 def capture():
+    """Capture the primary display as a high-quality JPEG image."""
+    if not SCREEN_CAPTURE_AVAILABLE:
+        raise RuntimeError("screen capture dependencies missing")
     with ImageGrab.grab(all_screens=False) as frame:
         frame.thumbnail((4096, 4096))
-        with io.BytesIO() as buf:
-            frame.convert("RGB").save(buf, format="JPEG", quality=92, subsampling=0)
-            if buf.tell() > 12 * 1024 * 1024:
-                raise ValueError("oversize")
-            return buf.getvalue()
+        rgb = frame.convert("RGB")
+        width, height = rgb.size
+        for quality, subsampling in ((90, 0), (82, 2), (72, 2)):
+            with io.BytesIO() as buf:
+                rgb.save(buf, format="JPEG", quality=quality, subsampling=subsampling)
+                if buf.tell() <= MAX_SCREENSHOT_BYTES:
+                    return buf.getvalue(), (width, height)
+        raise ValueError("oversize")
+
 
 class ScreenSession:
-    def __init__(self):
-        self.key = None
-        self.deadline = 0
-        self.paired = False
-        self.closed = threading.Event()
-        self.closed.set()
-        self.count = 0
-        self.last = -10
+    """Stateless per-request X25519 + AES-GCM encrypted screenshot handler."""
 
-    def handle(self, msg, send, show, current, grab=capture):
+    def __init__(self, log_cb=None):
+        self._lock = threading.Lock()
+        self._last_grab = -10.0
+        self._log_cb = log_cb
+
+    def handle(self, msg, send, current, grab=capture):
         rid = msg.get("id")
         if not isinstance(rid, str) or len(rid) != 36 or not current():
             return
+
         def reply(cmd, **fields):
             if current():
                 send(dict(cmd=cmd, id=rid, **fields))
+
+        cmd = msg.get("cmd")
+        if cmd in ("screen_pair", "screen_take"):
+            reply("screen_error", reason="upgrade")
+            return
+        if cmd != "screen_grab":
+            return
+        if not SCREEN_CAPTURE_AVAILABLE:
+            reply("screen_error", reason="unavailable")
+            return
+
+        with self._lock:
+            now = time.monotonic()
+            if now - self._last_grab < 0.35:
+                reply("screen_error", reason="busy")
+                return
+            self._last_grab = now
+
         try:
-            if msg["cmd"] == "screen_pair":
-                if time.monotonic() - self.last < 2 or not show:
-                    reply("screen_error", reason="busy")
-                    return
-                self.last = time.monotonic()
-                self.paired = False
-                peer = X25519PublicKey.from_public_bytes(base64.b64decode(msg["key"], validate=True))
-                private = X25519PrivateKey.generate()
-                pin = f"{secrets.randbelow(1000000):06d}"
-                self.key = hashlib.sha256(private.exchange(peer) + pin.encode()).digest()
-                self.deadline = time.monotonic() + 90
-                self.closed = threading.Event()
-                self.count = 0
-                self.pending = rid
-                show(self, pin)
-                reply("screen_challenge", key=base64.b64encode(private.public_key().public_bytes_raw()).decode())
-                return
+            peer_bytes = base64.b64decode(msg.get("key", ""), validate=True)
+            peer = X25519PublicKey.from_public_bytes(peer_bytes)
+            private = X25519PrivateKey.generate()
             token = rid.encode("ascii")
-            if (self.key is None or (not self.paired and (time.monotonic() > self.deadline or rid != self.pending))
-                or not hmac.compare_digest(hmac.digest(self.key, token, "sha256"), base64.b64decode(msg.get("proof",""), validate=True))):
-                self.key = None
-                reply("screen_error", reason="pair")
-                return
-            if time.monotonic() - getattr(self,"last_grab",-10) < 0.8:
-                reply("screen_error",reason="busy")
-                return
-            self.paired = True
-            if not self.closed.wait(1.5) or not current():
-                reply("screen_error",reason="busy")
-                return
-            time.sleep(0.13)
-            self.last_grab = time.monotonic()
+            session_key = hashlib.sha256(private.exchange(peer) + token).digest()
+
+            result = grab()
+            if isinstance(result, tuple):
+                jpeg_bytes, size = result
+            else:
+                jpeg_bytes, size = result, None
+
             nonce = os.urandom(12)
-            sealed = nonce + AESGCM(self.key).encrypt(nonce, grab(), token)
-            for start in range(0, len(sealed), 24576):
+            sealed = nonce + AESGCM(session_key).encrypt(nonce, jpeg_bytes, token)
+
+            reply(
+                "screen_key",
+                key=base64.b64encode(private.public_key().public_bytes_raw()).decode("ascii"),
+            )
+            for start in range(0, len(sealed), CHUNK_BYTES):
                 if not current():
                     return
-                reply("screen_data", data=base64.b64encode(sealed[start:start+24576]).decode())
+                reply(
+                    "screen_data",
+                    data=base64.b64encode(sealed[start : start + CHUNK_BYTES]).decode("ascii"),
+                )
             reply("screen_done")
-        except Exception:
+
+            if self._log_cb is not None:
+                kb = max(1, len(jpeg_bytes) // 1024)
+                if size:
+                    self._log_cb(f"已发送主屏幕截图（{size[0]}×{size[1]}，{kb} KB）")
+                else:
+                    self._log_cb(f"已发送主屏幕截图（{kb} KB）")
+        except Exception as exc:
+            if self._log_cb is not None:
+                self._log_cb(f"截图失败：{exc}")
             reply("screen_error", reason="capture")
