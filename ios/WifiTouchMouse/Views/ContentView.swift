@@ -1,4 +1,5 @@
 import SwiftUI
+import Network
 import UIKit
 
 struct ContentView: View {
@@ -17,6 +18,11 @@ struct ContentView: View {
     @State private var showManualIPSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showDevicesSheet = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var opening = true
+    @State private var expanded = false
+    @State private var showScreenshot = false
+    @State private var wifiNotice = false
     @State private var showKeyboardSheet = false
     @State private var showsShortcutFade = false
     @State private var manualIPInput: String = ""
@@ -138,6 +144,30 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
         }
+        .overlay {
+            if opening && !reduceMotion {
+                OpeningGlass(expanded: expanded)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+        }
+        .task {
+            guard opening && !reduceMotion else { opening = false; return }
+            do {
+                try await Task.sleep(for: .milliseconds(320))
+                withAnimation(.spring(duration:0.56,bounce:0.12)) { expanded = true }
+                try await Task.sleep(for: .milliseconds(380))
+                withAnimation(.easeOut(duration:0.24)) { opening = false }
+            } catch { opening = false }
+        }
+        .sheet(isPresented: $showScreenshot, onDismiss: { client.screen.cancel() }) {
+            ComputerScreenSheet(transfer:client.screen, client:client)
+        }
+        .alert("截图需要 Wi-Fi 连接", isPresented:$wifiNotice) {
+            Button("好", role:.cancel) {}
+        }
         .sheet(isPresented: $showManualIPSheet) {
             manualConnectionSheet
         }
@@ -257,22 +287,24 @@ struct ContentView: View {
                 .accessibilityHidden(true)
 
             if case let .connected(host, displayName) = activeConnectionState {
-                let ip = transportMode == .wifi ? host : ""
-                let name = displayName.isEmpty || displayName == ip ? "Windows PC" : displayName
+                let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = label.isEmpty || (transportMode == .wifi && label == host)
+                    || IPv4Address(label) != nil || IPv6Address(label) != nil
+                    ? "我的电脑" : label
 
                 ViewThatFits(in: .horizontal) {
-                    connectionIdentity(name: name, ip: ip)
+                    connectionIdentity(name: name)
                     ScrollView(.horizontal, showsIndicators: false) {
-                        connectionIdentity(name: name, ip: ip)
+                        connectionIdentity(name: name)
                             .frame(height: 44)
                     }
                     .defaultScrollAnchor(.leading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(ip.isEmpty ? "已连接 \(name)" : "已连接 \(name)，IP \(ip)")
+                .accessibilityLabel("已连接 \(name)")
             } else {
-                Text(activeConnectionState.statusLabel)
+                Text(connectionSummary)
                     .font(.system(size: 12.5, weight: .semibold))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -306,20 +338,19 @@ struct ContentView: View {
         .adaptiveGlass(.regular, in: .roundedRect(20), isDark: isDark)
     }
 
-    private func connectionIdentity(name: String, ip: String) -> some View {
-        HStack(spacing: 6) {
-            Text(name)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.primary)
-            if !ip.isEmpty {
-                Text(ip)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
+    private var connectionSummary: String {
+        if transportMode == .wifi, case .connecting = activeConnectionState {
+            return "正在连接…"
         }
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityElement(children: .combine)
+        return activeConnectionState.statusLabel
+    }
+
+    private func connectionIdentity(name: String) -> some View {
+        Text(name)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private func connectionAction(
@@ -472,6 +503,17 @@ struct ContentView: View {
                     y: isDark ? 4 : 3
                 )
 
+            Canvas { ctx, size in
+                for x in stride(from: CGFloat(12), to: size.width-8, by: 17) {
+                    for y in stride(from: CGFloat(12), to: size.height-8, by: 17) {
+                        let dx = x-size.width/2, dy = y-size.height/2
+                        let fade = min(1,max(0,(sqrt(dx*dx+dy*dy)-72)/60))
+                        ctx.fill(Path(ellipseIn:CGRect(x:x,y:y,width:1.4,height:1.4)),
+                                 with:.color(Color.blue.opacity(0.20*Double(fade))))
+                    }
+                }
+            }.clipShape(shape).allowsHitTesting(false)
+
             // 边缘轻透液态玻璃折射边界（允许穿透，不拦截手势）
             shape
                 .fill(.clear)
@@ -585,6 +627,11 @@ struct ContentView: View {
                         .frame(width: 86)
                     HoldActionButton(title: "关闭窗口", icon: "xmark.square", isDark: isDark, action: sendCloseActiveWindow)
                         .frame(width: 114)
+                    liquidActionButton("截图", icon: "camera.viewfinder", shortcut: true) {
+                        if transportMode == .wifi { showScreenshot = true }
+                        else { wifiNotice = true }
+                    }
+                    .accessibilityLabel("截取电脑主屏幕")
                 }
                 .frame(height: 44)
                 .padding(.bottom, 4)
@@ -1500,6 +1547,8 @@ private struct LiquidBackdropView: View {
             ZStack {
                 // 深色模式：纯正 OLED 黑色 (#000000)
                 Color.black
+                RadialGradient(colors:[Color.indigo.opacity(0.32), .clear],center:.bottomTrailing,startRadius:0,endRadius:380)
+                RadialGradient(colors:[Color.blue.opacity(0.22), .clear],center:.bottomLeading,startRadius:0,endRadius:330)
 
                 // 手指滑动时投射极克制的中性冷白/银灰微光，点亮四周液态玻璃边缘折射
                 if let glow = touchGlow {
@@ -1528,6 +1577,8 @@ private struct LiquidBackdropView: View {
             ZStack {
                 // 浅色模式：清爽浅灰白底色，确保液态玻璃边界、阴影与高光层次分明
                 Color(.systemGroupedBackground)
+                RadialGradient(colors:[Color.blue.opacity(0.22), .clear],center:.bottomLeading,startRadius:0,endRadius:350)
+                RadialGradient(colors:[Color.indigo.opacity(0.16), .clear],center:.bottomTrailing,startRadius:0,endRadius:310)
 
                 if let glow = touchGlow {
                     let center = UnitPoint(
@@ -1606,5 +1657,35 @@ private struct PhysicalMouseButton: View {
                     }
                 }
         )
+    }
+}
+
+
+private struct OpeningGlass: View {
+    let expanded: Bool
+    @State private var signal = false
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color(uiColor:.systemGroupedBackground)
+                RadialGradient(colors:[Color.cyan.opacity(0.20),.clear],center:.center,startRadius:5,endRadius:320)
+                RoundedRectangle(cornerRadius:30,style:.continuous)
+                    .fill(LinearGradient(colors:[.cyan,.blue], startPoint:.topLeading,endPoint:.bottomTrailing))
+                    .opacity(expanded ? 0.10 : 1)
+                    .overlay {
+                        ZStack {
+                            Image(systemName:"cursorarrow").font(.system(size:44,weight:.bold)).offset(x:-10,y:9)
+                            Image(systemName:"wifi").font(.system(size:32,weight:.semibold))
+                                .rotationEffect(.degrees(44)).offset(x:17,y:-17)
+                                .opacity(signal ? 1 : 0)
+                        }.foregroundStyle(.white).opacity(expanded ? 0 : 1)
+                    }
+                    .frame(width:expanded ? max(1,geo.size.width-24) : 114,
+                           height:expanded ? geo.size.height*0.54 : 114)
+                    .scaleEffect(signal ? 1 : 0.80)
+                    .shadow(color:.blue.opacity(0.18), radius:24,y:8)
+            }
+            .onAppear { withAnimation(.spring(duration:0.31,bounce:0.16)) { signal = true } }
+        }
     }
 }
