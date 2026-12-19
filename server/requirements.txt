@@ -1,6 +1,10 @@
 # Wi-Fi image paste (Pillow) and the existing encrypted screen capture.
 -r requirements-screen.txt
 
+# Wireless microphone audio streaming (UDP 50003 -> VB-CABLE Input).
+numpy
+sounddevice
+
 # Optional for Wi-Fi only. Include the original BLE transport in Windows builds.
 winrt-runtime; sys_platform == "win32"
 winrt-Windows.Foundation; sys_platform == "win32"

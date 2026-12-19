@@ -16,6 +16,7 @@ CHUNK_BYTES = 64 * 1024
 MAX_PIXELS = 4096 * 4096
 IDLE_SECONDS = 5.0
 TRANSFER_SECONDS = 20.0
+CF_BITMAP = 2
 CF_DIB = 8
 GMEM_MOVEABLE = 0x0002
 HWND_MESSAGE = -3
@@ -116,6 +117,8 @@ class WindowsClipboard:
         user.GetForegroundWindow.restype = wt.HWND
         user.GetClipboardSequenceNumber.argtypes = ()
         user.GetClipboardSequenceNumber.restype = wt.DWORD
+        user.IsClipboardFormatAvailable.argtypes = (wt.UINT,)
+        user.IsClipboardFormatAvailable.restype = wt.BOOL
         user.OpenClipboard.argtypes = (wt.HWND,)
         user.OpenClipboard.restype = wt.BOOL
         user.EmptyClipboard.argtypes = ()
@@ -174,6 +177,12 @@ class WindowsClipboard:
                 kernel.GlobalFree(handle)
             user.DestroyWindow(owner)
 
+    def has_image(self):
+        return bool(
+            self.user.IsClipboardFormatAvailable(CF_DIB)
+            or self.user.IsClipboardFormatAvailable(CF_BITMAP)
+        )
+
     def paste(self, upload, send_paste, current):
         try:
             dib = to_dib(upload.data)
@@ -182,12 +191,12 @@ class WindowsClipboard:
         if not current() or not upload.target or self.user.GetForegroundWindow() != upload.target:
             return "focus"
         try:
-            sequence = self.write(dib)
+            self.write(dib)
         except OSError:
             return "clipboard"
         time.sleep(0.1)
         if not current() or self.user.GetForegroundWindow() != upload.target:
             return "focus"
-        if not sequence or self.user.GetClipboardSequenceNumber() != sequence:
+        if not self.has_image():
             return "changed"
         return "" if send_paste() else "input"

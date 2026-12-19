@@ -154,6 +154,7 @@ class ReceiverTests(unittest.TestCase):
         self.clip.user = Mock()
         self.clip.user.GetForegroundWindow.return_value = 77
         self.clip.user.GetClipboardSequenceNumber.return_value = 45
+        self.clip.user.IsClipboardFormatAvailable.side_effect = lambda fmt: fmt == ip.CF_DIB
         self.clip.write = Mock(return_value=45)
         self.server.clipboard = self.clip
         self.rid = str(uuid.uuid4()).upper()
@@ -251,7 +252,15 @@ class ReceiverTests(unittest.TestCase):
         self.client.sendall(frame(self.png, self.rid))
         self.assertEqual(self.reply()["reason"], "clipboard")
         self.clip.write.side_effect = None
+        # Sequence bump from Windows clipboard history/listeners must still paste if image remains.
         self.clip.user.GetClipboardSequenceNumber.return_value = 46
+        self.clip.user.IsClipboardFormatAvailable.side_effect = lambda fmt: fmt == ip.CF_BITMAP
+        self.client.sendall(frame(self.png, self.rid))
+        self.assertTrue(self.reply()["ok"])
+        self.mouse._send_inputs.assert_called_once()
+        # Missing image formats in clipboard should still cancel paste.
+        self.mouse._send_inputs.reset_mock()
+        self.clip.user.IsClipboardFormatAvailable.side_effect = lambda fmt: False
         self.client.sendall(frame(self.png, self.rid))
         self.assertEqual(self.reply()["reason"], "changed")
         self.mouse._send_inputs.assert_not_called()

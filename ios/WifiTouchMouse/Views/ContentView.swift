@@ -11,6 +11,7 @@ struct ContentView: View {
     @StateObject private var bleClient = BluetoothMouseClient()
     @StateObject private var discovery = LanDiscoveryService()
     @StateObject private var imagePaste = ImagePasteModel()
+    @StateObject private var wirelessMic = WirelessMicController()
     @ObservedObject private var hapticManager = HapticManager.shared
 
     @AppStorage("WifiTouchMouse.transportMode") private var transportModeRaw: String = TransportMode.wifi.rawValue
@@ -221,6 +222,9 @@ struct ContentView: View {
             HapticManager.shared.selection()
         }
         .onChange(of: activeConnectionState) { oldState, newState in
+            if !newState.isConnected && wirelessMic.isActive {
+                wirelessMic.stopForDisconnect(showNotice: true)
+            }
             if newState.isConnected && !oldState.isConnected {
                 HapticManager.shared.notifyConnected()
             } else if case .failed = newState, transportMode != .wifi || !client.isAutoConnecting {
@@ -404,6 +408,7 @@ struct ContentView: View {
                         Button("断开当前连接", role: .destructive) {
                             suppressNextDisconnectWarning = true
                             if transportMode == .wifi {
+                                wirelessMic.stop(client: client)
                                 client.disconnect(userInitiated: true)
                             } else {
                                 bleClient.disconnect(userInitiated: true)
@@ -595,6 +600,7 @@ struct ContentView: View {
                     liquidActionButton("复制", icon: "doc.on.doc", shortcut: true, action: sendCopy)
                     liquidActionButton("粘贴", icon: "doc.on.clipboard", shortcut: true, action: sendPaste)
                     imagePasteButton
+                    wirelessMicButton
                     liquidActionButton("撤回", icon: "arrow.uturn.backward", shortcut: true, action: sendUndo)
                         .disabled(!supportsKeyboardCommands)
                         .accessibilityHint(supportsKeyboardCommands ? "向电脑发送 Ctrl+Z" : "请更新电脑接收端")
@@ -695,6 +701,52 @@ struct ContentView: View {
             .accessibilityAction(named: "从相册选择") { beginImagePaste(fromAlbum: true) }
     }
 
+    private var wirelessMicButton: some View {
+        let active = wirelessMic.isActive
+        let busy = wirelessMic.isBusy
+        let tintColor: Color? = {
+            if active {
+                return Color.red.opacity(isDark ? 0.78 : 0.88)
+            }
+            if busy {
+                return Color.red.opacity(0.28)
+            }
+            return nil
+        }()
+        let labelForeground: AnyShapeStyle = {
+            if active {
+                return AnyShapeStyle(.white)
+            }
+            if isDark {
+                return AnyShapeStyle(activeIsConnected ? Color.white.opacity(0.92) : Color.white.opacity(0.45))
+            }
+            return AnyShapeStyle(activeIsConnected ? Color.primary : Color.secondary.opacity(0.60))
+        }()
+
+        return Button {
+            wirelessMic.toggle(client: client, wifi: transportMode == .wifi)
+        } label: {
+            Label(active ? "开麦中" : "麦克风", systemImage: active ? "mic.fill" : "mic")
+                .labelStyle(ShortcutLabelStyle())
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(labelForeground)
+                .opacity(busy ? 0 : 1)
+                .frame(maxHeight: .infinity)
+                .overlay {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .contentShape(Capsule())
+                .adaptiveGlass(.regular, tint: tintColor, interactive: true, in: .capsule, isDark: isDark)
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityLabel(active ? "关闭无线麦克风" : "开启无线麦克风")
+        .accessibilityValue(active ? "正在收音" : "未开启")
+        .accessibilityHint("通过 Wi-Fi 将 iPhone 话筒作为电脑麦克风使用")
+    }
+
     private func beginImagePaste(fromAlbum: Bool) {
         guard activeIsConnected, scenePhase == .active else { return }
         imagePaste.begin(client: client, wifi: transportMode == .wifi, fromAlbum: fromAlbum)
@@ -702,7 +754,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var imagePasteNotice: some View {
-        if let notice = imagePaste.notice {
+        if let notice = imagePaste.notice ?? wirelessMic.notice {
             Text(notice)
                 .font(.footnote.weight(.medium))
                 .multilineTextAlignment(.center)
@@ -916,6 +968,7 @@ struct ContentView: View {
                             Button {
                                 HapticManager.shared.actionTap()
                                 suppressNextDisconnectWarning = true
+                                wirelessMic.stop(client: client)
                                 client.disconnect(userInitiated: true)
                                 showManualIPSheet = false
                             } label: {
@@ -1046,6 +1099,9 @@ struct ContentView: View {
             client.activateWiFi(discovery)
         } else {
             discovery.stopScan()
+            if wirelessMic.isActive {
+                wirelessMic.stop(client: client, noticeMessage: "已切至蓝牙，无线麦克风已关闭")
+            }
             client.disconnect(userInitiated: false)
             transportModeRaw = mode.rawValue
             bleClient.activateAndScan(autoReconnect: true)

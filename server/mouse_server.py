@@ -8,12 +8,14 @@ WifiTouchMouse - Windows 局域网无线触控板接收端
 - UDP 50002: 局域网自动发现（收到 "DISCOVER_WIFI_MOUSE" 回复主机名、IP、端口 JSON）
 - UDP 50000: 高频相对位移与平滑滚轮滚动（非阻塞极速响应）
 - TCP 50001: 按行 JSON 控制指令，image_paste 头后紧跟 length 字节的图片分块
+- UDP 50003: 手机无线麦克风低延迟音频流（48kHz / Mono / Int16 / 10ms，路由至 VB-CABLE Input）
 """
 
 if __package__:
-    from . import image_paste
+    from . import image_paste, mic_receiver
 else:
     import image_paste
+    import mic_receiver
 
 try:
     from screen_capture import SCREEN_CAPTURE_AVAILABLE, ScreenSession
@@ -44,6 +46,7 @@ from typing import Optional
 UDP_MOVE_PORT = 50000
 TCP_CLICK_PORT = 50001
 UDP_DISCOVER_PORT = 50002
+UDP_MIC_PORT = mic_receiver.UDP_MIC_PORT
 
 BLE_SERVICE_UUID = "7F3A0001-9B4C-4E1A-A8F0-5C6D7E8F9A01"
 BLE_MOVE_CHAR_UUID = "7F3A0002-9B4C-4E1A-A8F0-5C6D7E8F9A01"
@@ -52,7 +55,7 @@ BLE_INFO_CHAR_UUID = "7F3A0004-9B4C-4E1A-A8F0-5C6D7E8F9A01"
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 ZOOM_LEVELS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
 MONITOR_DEFAULTTONEAREST = 2
@@ -911,7 +914,7 @@ def get_local_ip_for_peer(peer_ip: str) -> str:
 def add_windows_firewall_rules() -> tuple:
     """
     通过 UAC 提权调用 netsh 添加 Windows 防火墙入站放行规则。
-    放行端口：UDP 50000、UDP 50002、TCP 50001。
+    放行端口：UDP 50000、UDP 50002、UDP 50003、TCP 50001。
     返回 (ok: bool, message: str)
     """
     if platform.system() != "Windows":
@@ -921,6 +924,7 @@ def add_windows_firewall_rules() -> tuple:
         'netsh advfirewall firewall delete rule name="WifiTouchMouse UDP Move" >nul 2>&1',
         'netsh advfirewall firewall delete rule name="WifiTouchMouse UDP Discover" >nul 2>&1',
         'netsh advfirewall firewall delete rule name="WifiTouchMouse TCP Click" >nul 2>&1',
+        'netsh advfirewall firewall delete rule name="WifiTouchMouse UDP Mic" >nul 2>&1',
         (
             f'netsh advfirewall firewall add rule name="WifiTouchMouse UDP Move" '
             f'dir=in action=allow protocol=UDP localport={UDP_MOVE_PORT} profile=any'
@@ -932,6 +936,10 @@ def add_windows_firewall_rules() -> tuple:
         (
             f'netsh advfirewall firewall add rule name="WifiTouchMouse TCP Click" '
             f'dir=in action=allow protocol=TCP localport={TCP_CLICK_PORT} profile=any'
+        ),
+        (
+            f'netsh advfirewall firewall add rule name="WifiTouchMouse UDP Mic" '
+            f'dir=in action=allow protocol=UDP localport={UDP_MIC_PORT} profile=any'
         ),
     ]
     cmd_line = "/c " + " & ".join(commands)
@@ -945,20 +953,20 @@ def add_windows_firewall_rules() -> tuple:
 
     if is_admin:
         try:
-            for del_cmd in commands[:3]:
+            for del_cmd in commands[:4]:
                 subprocess.run(
                     ["cmd.exe", "/c", del_cmd],
                     capture_output=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             res = subprocess.run(
-                ["cmd.exe", "/c", " && ".join(commands[3:])],
+                ["cmd.exe", "/c", " && ".join(commands[4:])],
                 capture_output=True,
                 text=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if res.returncode == 0:
-                return True, "防火墙规则已成功放行（UDP 50000/50002, TCP 50001）。"
+                return True, "防火墙规则已成功放行（UDP 50000/50002/50003, TCP 50001）。"
             return False, f"添加规则失败：{res.stderr.strip() or res.stdout.strip()}"
         except Exception as exc:
             return False, f"执行 netsh 异常：{exc}"
@@ -974,7 +982,7 @@ def add_windows_firewall_rules() -> tuple:
             0,  # SW_HIDE
         )
         if ret > 32:
-            return True, "已请求管理员权限并执行防火墙放行（UDP 50000/50002, TCP 50001）。"
+            return True, "已请求管理员权限并执行防火墙放行（UDP 50000/50002/50003, TCP 50001）。"
         return False, "未能获取管理员权限（用户取消或被系统阻止）。"
     except Exception as exc:
         return False, f"请求提权失败：{exc}"
@@ -1295,12 +1303,14 @@ class WifiMouseServer:
         udp_move_port: int = UDP_MOVE_PORT,
         tcp_click_port: int = TCP_CLICK_PORT,
         udp_discover_port: int = UDP_DISCOVER_PORT,
+        udp_mic_port: int = UDP_MIC_PORT,
         dry_run: bool = False,
         enable_ble: bool = True,
     ):
         self.udp_move_port = udp_move_port
         self.tcp_click_port = tcp_click_port
         self.udp_discover_port = udp_discover_port
+        self.udp_mic_port = udp_mic_port
         self.enable_ble = enable_ble
         self.mouse = WindowsMouseController(dry_run=dry_run)
         self.hostname = socket.gethostname()
@@ -1327,6 +1337,12 @@ class WifiMouseServer:
         self._ble_text_finished = deque(maxlen=64)
         self.screen_session = ScreenSession(log_cb=self._log) if ScreenSession is not None else None
         self.status_log = queue.Queue(maxsize=200)
+        self.mic = mic_receiver.WirelessMicReceiver(
+            udp_port=self.udp_mic_port,
+            log_cb=self._log,
+            allowed_ip_getter=lambda: self.connected_client_ip,
+            dry_run=dry_run,
+        )
         self.clipboard = None
         if not self.mouse.dry_run and image_paste.Image is not None:
             try:
@@ -1416,13 +1432,19 @@ class WifiMouseServer:
             self._threads.append(t)
 
         self._log(
-            f"服务已启动：UDP {self.udp_move_port} / TCP {self.tcp_click_port} / 发现 UDP {self.udp_discover_port}"
+            f"服务已启动：UDP {self.udp_move_port} / TCP {self.tcp_click_port} / "
+            f"发现 UDP {self.udp_discover_port} / 麦克风 UDP {self.udp_mic_port}"
         )
+        try:
+            self.mic.start_listener()
+        except OSError as exc:
+            self._log(f"警告：无线麦克风 UDP {self.udp_mic_port} 启动失败：{exc}")
         if self.ble is not None:
             self.ble.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        self.mic.stop_listener()
         if self.ble is not None:
             self.ble.stop()
         self.mouse.release_all_buttons()
@@ -1478,6 +1500,7 @@ class WifiMouseServer:
                     "ip": reply_ip,
                     "udp_port": self.udp_move_port,
                     "tcp_port": self.tcp_click_port,
+                    "mic_port": self.udp_mic_port,
                     "version": APP_VERSION,
                 }
                 try:
@@ -1595,11 +1618,17 @@ class WifiMouseServer:
             SCREEN_CAPTURE_AVAILABLE and self.screen_session is not None and not self.mouse.dry_run
         )
         try:
+            mic_status = self.mic.get_status(refresh=True)
             welcome = {
                 "cmd": "welcome",
                 "screen_v1": screen_ready,
                 "screen_v2": screen_ready,
                 "image_paste_v1": self.clipboard is not None,
+                "mic_v1": True,
+                "mic_port": self.udp_mic_port,
+                "mic_available": mic_status["available"],
+                "mic_device": mic_status["device"],
+                "mic_active": mic_status["active"],
                 "hostname": self.hostname,
                 "version": APP_VERSION,
                 "keyboard_input": True,
@@ -1672,6 +1701,7 @@ class WifiMouseServer:
                     self.connected_device_name = None
 
             if is_current:
+                self.mic.stop_stream()
                 if self.mouse.release_all_buttons():
                     self._log("连接断开，已自动释放按住的鼠标按键（防卡键）")
                 self._log(f"手机已断开：{client_ip}")
@@ -1923,6 +1953,15 @@ class WifiMouseServer:
                 snap = self.mouse.get_zoom_status()
                 resp = {"cmd": "zoom_status", **snap}
                 self._send_tcp_reply(conn, resp)
+        elif cmd == "mic_status" and not is_ble and conn is not None:
+            status = self.mic.get_status(refresh=True)
+            self._send_tcp_reply(conn, {"cmd": "mic_status", **status})
+        elif cmd == "mic_start" and not is_ble and conn is not None:
+            ok, status = self.mic.start_stream()
+            self._send_tcp_reply(conn, {"cmd": "mic_status", "ok": ok, **status})
+        elif cmd == "mic_stop" and not is_ble and conn is not None:
+            status = self.mic.stop_stream()
+            self._send_tcp_reply(conn, {"cmd": "mic_status", "ok": True, **status})
         elif cmd == "release_all":
             self.mouse.release_all_buttons()
         elif cmd == "hello":
@@ -2795,7 +2834,7 @@ class DarkStatusWindow:
 
         ports_text = (
             f"端口  移动 UDP {self.server.udp_move_port}  ·  控制 TCP {self.server.tcp_click_port}"
-            f"  ·  发现 UDP {self.server.udp_discover_port}"
+            f"  ·  发现 UDP {self.server.udp_discover_port}  ·  麦克风 UDP {self.server.udp_mic_port}"
         )
         label(network, ports_text, bg=self.CARD_BG, size=8, color=self.TEXT_SECONDARY).pack(
             anchor="w", pady=(8, 0),
@@ -3041,12 +3080,14 @@ def main() -> int:
     parser.add_argument("--udp-move-port", type=int, default=UDP_MOVE_PORT)
     parser.add_argument("--tcp-click-port", type=int, default=TCP_CLICK_PORT)
     parser.add_argument("--udp-discover-port", type=int, default=UDP_DISCOVER_PORT)
+    parser.add_argument("--udp-mic-port", type=int, default=UDP_MIC_PORT)
     args = parser.parse_args()
 
     server = WifiMouseServer(
         udp_move_port=args.udp_move_port,
         tcp_click_port=args.tcp_click_port,
         udp_discover_port=args.udp_discover_port,
+        udp_mic_port=args.udp_mic_port,
         dry_run=args.dry_run,
         enable_ble=not args.no_ble,
     )

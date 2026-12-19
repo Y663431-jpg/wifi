@@ -58,6 +58,10 @@ final class MouseNetworkClient: ObservableObject {
     @Published private(set) var supportsTextEnter = false
     @Published private(set) var imagePasteSession: UUID?
     @Published private(set) var isMagnifierActive = false
+    @Published private(set) var supportsWirelessMic = false
+    @Published private(set) var micPort: UInt16 = WirelessMicPacket.defaultPort
+    @Published private(set) var micAvailableOnHost = false
+    @Published private(set) var micHostDeviceName: String = ""
 
     static let lastIPStorageKey = "WifiTouchMouse.lastHostIP"
     static let lastNameStorageKey = "WifiTouchMouse.lastHostName"
@@ -84,6 +88,7 @@ final class MouseNetworkClient: ObservableObject {
     private var connectionToken = UUID()
     private let textSubmission = RemoteTextSubmission()
     private let imageTransfer = ImagePasteTransfer()
+    private var pendingMicReply: (continuation: CheckedContinuation<MicServerReply?, Never>, timeout: Task<Void, Never>)?
 
     var lastSavedIP: String {
         UserDefaults.standard.string(forKey: Self.lastIPStorageKey) ?? ""
@@ -403,6 +408,39 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("zoom_status")
     }
 
+    func refreshMicStatus() {
+        guard connectionState.isConnected, supportsWirelessMic else { return }
+        sendTCPCommand("mic_status")
+    }
+
+    func requestMicStart() async -> MicServerReply? {
+        guard connectionState.isConnected, supportsWirelessMic else { return nil }
+        finishPendingMicReply(nil)
+        return await withCheckedContinuation { continuation in
+            let timeout = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.finishPendingMicReply(nil)
+            }
+            pendingMicReply = (continuation, timeout)
+            sendTCPCommand("mic_start") { [weak self] in
+                self?.finishPendingMicReply(nil)
+            }
+        }
+    }
+
+    func requestMicStop() {
+        guard connectionState.isConnected, supportsWirelessMic else { return }
+        sendTCPCommand("mic_stop")
+    }
+
+    private func finishPendingMicReply(_ reply: MicServerReply?) {
+        guard let pending = pendingMicReply else { return }
+        pendingMicReply = nil
+        pending.timeout.cancel()
+        pending.continuation.resume(returning: reply)
+    }
+
     func toggleDragLock() {
         if isDragLocked {
             isDragLocked = false
@@ -521,6 +559,14 @@ final class MouseNetworkClient: ObservableObject {
                 supportsTextEnter = obj["text_enter"] as? Bool == true
                 imagePasteSession = obj["image_paste_v1"] as? Bool == true ? connectionToken : nil
                 isMagnifierActive = obj["zoom_active"] as? Bool == true
+                supportsWirelessMic = obj["mic_v1"] as? Bool == true
+                if let portInt = obj["mic_port"] as? Int, portInt > 0, portInt <= Int(UInt16.max) {
+                    micPort = UInt16(portInt)
+                } else {
+                    micPort = WirelessMicPacket.defaultPort
+                }
+                micAvailableOnHost = obj["mic_available"] as? Bool == true
+                micHostDeviceName = obj["mic_device"] as? String ?? ""
                 connectionState = .connected(host: connectedHostIP, displayName: hostname)
                 sendTCPCommand("hello", extra: ["device": UIDevice.current.name])
                 startHeartbeat(token: connectionToken)
@@ -530,6 +576,33 @@ final class MouseNetworkClient: ObservableObject {
             case "zoom_status":
                 isMagnifierActive = (obj["active"] as? Bool)
                     ?? ((obj["actual_level"] as? Double ?? 1) > 1.01)
+            case "mic_status":
+                let available = obj["available"] as? Bool == true
+                let active = obj["active"] as? Bool == true
+                let ok = (obj["ok"] as? Bool) ?? available
+                let device = obj["device"] as? String ?? ""
+                let reason = obj["reason"] as? String ?? ""
+                let message = obj["message"] as? String ?? ""
+                let port: UInt16
+                if let portInt = obj["port"] as? Int, portInt > 0, portInt <= Int(UInt16.max) {
+                    port = UInt16(portInt)
+                } else {
+                    port = micPort
+                }
+                micPort = port
+                micAvailableOnHost = available
+                micHostDeviceName = device
+                finishPendingMicReply(
+                    MicServerReply(
+                        ok: ok,
+                        available: available,
+                        active: active,
+                        port: port,
+                        device: device,
+                        reason: reason,
+                        message: message
+                    )
+                )
             case "image_paste_result":
                 imageTransfer.receive(obj)
             case "input_text_result":
@@ -581,6 +654,11 @@ final class MouseNetworkClient: ObservableObject {
         supportsKeyboardCommands = false
         supportsTextEnter = false
         isMagnifierActive = false
+        supportsWirelessMic = false
+        micPort = WirelessMicPacket.defaultPort
+        micAvailableOnHost = false
+        micHostDeviceName = ""
+        finishPendingMicReply(nil)
         screen.disconnected()
         textSubmission.connectionLost()
         timeoutTask?.cancel()
