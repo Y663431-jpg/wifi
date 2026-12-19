@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import Combine
 import Foundation
@@ -10,7 +11,7 @@ enum WirelessMicPacket {
     static let defaultPort: UInt16 = 50003
     static let magic = Data([0x57, 0x4D, 0x49, 0x43]) // "WMIC"
     static let sampleRate: Double = 48_000
-    static let channels: AVAudioChannelCount = 1
+    static let channels: UInt32 = 1
     static let frameSamples: Int = 480
     static let frameBytes: Int = 960
     static let headerBytes: Int = 8
@@ -37,23 +38,29 @@ struct MicServerReply: Equatable {
     let message: String
 }
 
-/// Real-time audio capture, resampling (48 kHz / Mono / Int16), 10 ms framing, and UDP 50003 streaming.
+/// Real-time 10 ms low-latency microphone capture using CoreAudio VoiceProcessingIO AudioUnit.
+/// Delivers evenly paced 48 kHz / Mono / Int16 PCM frames (960 bytes) over UDP 50003 without the
+/// ~100 ms batching latency imposed by AVAudioInputNode.installTap.
 final class WirelessMicAudioEngine {
-    private let stateLock = NSLock()
     private let sendQueue = DispatchQueue(label: "com.wifitouchmouse.mic.udp", qos: .userInteractive)
+    private let renderScratchCapacityFrames: UInt32 = 8192
+    private let renderScratch: UnsafeMutablePointer<Int16>
 
-    private var engine: AVAudioEngine?
+    private var audioUnit: AudioComponentInstance?
     private var udpConnection: NWConnection?
     private var accumulator = Data(capacity: WirelessMicPacket.frameBytes * 4)
     private var sequence: UInt32 = 0
     private var running = false
-    private var hostIP: String = ""
-    private var port: UInt16 = WirelessMicPacket.defaultPort
     private var onError: (@Sendable (String) -> Void)?
     private var observers: [NSObjectProtocol] = []
 
+    init() {
+        renderScratch = UnsafeMutablePointer<Int16>.allocate(capacity: Int(renderScratchCapacityFrames))
+    }
+
     deinit {
         stop()
+        renderScratch.deallocate()
     }
 
     func start(
@@ -64,11 +71,7 @@ final class WirelessMicAudioEngine {
         stop()
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            throw NSError(
-                domain: "WirelessMicAudioEngine",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "音频端口无效"]
-            )
+            throw makeError(-1, "音频端口无效")
         }
 
         let session = AVAudioSession.sharedInstance()
@@ -86,18 +89,16 @@ final class WirelessMicAudioEngine {
         let connection = NWConnection(host: NWEndpoint.Host(hostIP), port: nwPort, using: udpParams)
         connection.start(queue: sendQueue)
 
-        stateLock.lock()
-        self.hostIP = hostIP
-        self.port = port
-        self.onError = onError
-        self.udpConnection = connection
-        self.accumulator.removeAll(keepingCapacity: true)
-        self.sequence = 0
-        self.running = true
-        stateLock.unlock()
+        sendQueue.sync {
+            self.onError = onError
+            self.udpConnection = connection
+            self.accumulator.removeAll(keepingCapacity: true)
+            self.sequence = 0
+            self.running = true
+        }
 
         do {
-            try startCaptureGraph()
+            try startAudioUnit()
             installAudioSessionObservers()
         } catch {
             stop()
@@ -107,133 +108,183 @@ final class WirelessMicAudioEngine {
 
     func stop() {
         removeAudioSessionObservers()
+        teardownAudioUnit()
 
-        stateLock.lock()
-        let currentEngine = engine
-        let currentConn = udpConnection
-        engine = nil
-        udpConnection = nil
-        running = false
-        onError = nil
-        accumulator.removeAll(keepingCapacity: false)
-        sequence = 0
-        stateLock.unlock()
-
-        if let currentEngine {
-            currentEngine.inputNode.removeTap(onBus: 0)
-            currentEngine.stop()
-            currentEngine.reset()
+        var connectionToCancel: NWConnection?
+        sendQueue.sync {
+            connectionToCancel = self.udpConnection
+            self.udpConnection = nil
+            self.running = false
+            self.onError = nil
+            self.accumulator.removeAll(keepingCapacity: false)
+            self.sequence = 0
         }
-        currentConn?.cancel()
+        connectionToCancel?.cancel()
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func startCaptureGraph() throws {
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: WirelessMicPacket.sampleRate,
-            channels: WirelessMicPacket.channels,
-            interleaved: true
-        ) else {
-            throw NSError(
-                domain: "WirelessMicAudioEngine",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "无法初始化 48kHz PCM 音频格式"]
+    private func startAudioUnit() throws {
+        teardownAudioUnit()
+
+        var desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_VoiceProcessingIO,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &desc) else {
+            throw makeError(-2, "无法初始化 iPhone 语音处理音频单元")
+        }
+
+        var unit: AudioComponentInstance?
+        let newStatus = AudioComponentInstanceNew(component, &unit)
+        guard newStatus == noErr, let createdUnit = unit else {
+            throw makeError(Int(newStatus), "创建音频采集单元失败 (\(newStatus))")
+        }
+
+        do {
+            var enableInput: UInt32 = 1
+            try checkStatus(
+                AudioUnitSetProperty(
+                    createdUnit,
+                    kAudioOutputUnitProperty_EnableIO,
+                    kAudioUnitScope_Input,
+                    1,
+                    &enableInput,
+                    UInt32(MemoryLayout<UInt32>.size)
+                ),
+                message: "启用麦克风输入失败"
             )
-        }
 
-        let newEngine = AVAudioEngine()
-        let inputNode = newEngine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw NSError(
-                domain: "WirelessMicAudioEngine",
-                code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "无法获取 iPhone 麦克风输入格式"]
+            var enableOutput: UInt32 = 0
+            _ = AudioUnitSetProperty(
+                createdUnit,
+                kAudioOutputUnitProperty_EnableIO,
+                kAudioUnitScope_Output,
+                0,
+                &enableOutput,
+                UInt32(MemoryLayout<UInt32>.size)
             )
-        }
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw NSError(
-                domain: "WirelessMicAudioEngine",
-                code: -4,
-                userInfo: [NSLocalizedDescriptionKey: "无法创建音频重采样转换器"]
+
+            var maxFrames: UInt32 = 4096
+            _ = AudioUnitSetProperty(
+                createdUnit,
+                kAudioUnitProperty_MaximumFramesPerSlice,
+                kAudioUnitScope_Global,
+                0,
+                &maxFrames,
+                UInt32(MemoryLayout<UInt32>.size)
             )
+
+            var streamFormat = AudioStreamBasicDescription(
+                mSampleRate: WirelessMicPacket.sampleRate,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 2,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 2,
+                mChannelsPerFrame: WirelessMicPacket.channels,
+                mBitsPerChannel: 16,
+                mReserved: 0
+            )
+            try checkStatus(
+                AudioUnitSetProperty(
+                    createdUnit,
+                    kAudioUnitProperty_StreamFormat,
+                    kAudioUnitScope_Output,
+                    1,
+                    &streamFormat,
+                    UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                ),
+                message: "设置 48kHz Int16 音频格式失败"
+            )
+
+            var callbackStruct = AURenderCallbackStruct(
+                inputProc: wirelessMicAudioUnitInputCallback,
+                inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+            )
+            try checkStatus(
+                AudioUnitSetProperty(
+                    createdUnit,
+                    kAudioOutputUnitProperty_SetInputCallback,
+                    kAudioUnitScope_Global,
+                    0,
+                    &callbackStruct,
+                    UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+                ),
+                message: "注册音频采集回调失败"
+            )
+
+            audioUnit = createdUnit
+            try checkStatus(AudioUnitInitialize(createdUnit), message: "初始化音频采集单元失败")
+            try checkStatus(AudioOutputUnitStart(createdUnit), message: "启动麦克风采集失败")
+        } catch {
+            audioUnit = nil
+            AudioOutputUnitStop(createdUnit)
+            AudioUnitUninitialize(createdUnit)
+            AudioComponentInstanceDispose(createdUnit)
+            throw error
         }
-
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer, inputFormat: inputFormat, targetFormat: targetFormat, converter: converter)
-        }
-
-        newEngine.prepare()
-        try newEngine.start()
-
-        stateLock.lock()
-        self.engine = newEngine
-        stateLock.unlock()
     }
 
-    private func processInputBuffer(
-        _ buffer: AVAudioPCMBuffer,
-        inputFormat: AVAudioFormat,
-        targetFormat: AVAudioFormat,
-        converter: AVAudioConverter
-    ) {
-        guard buffer.frameLength > 0 else { return }
+    private func teardownAudioUnit() {
+        guard let unit = audioUnit else { return }
+        audioUnit = nil
+        AudioOutputUnitStop(unit)
+        AudioUnitUninitialize(unit)
+        AudioComponentInstanceDispose(unit)
+    }
 
-        let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-        let outCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64
-        guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-            return
+    fileprivate func handleAudioUnitInput(
+        ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+        inTimeStamp: UnsafePointer<AudioTimeStamp>,
+        inBusNumber: UInt32,
+        inNumberFrames: UInt32
+    ) -> OSStatus {
+        guard let unit = audioUnit, inNumberFrames > 0, inNumberFrames <= renderScratchCapacityFrames else {
+            return noErr
         }
 
-        var provided = false
-        var convError: NSError?
-        let status = converter.convert(to: converted, error: &convError) { _, outStatus in
-            if provided {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            provided = true
-            outStatus.pointee = .haveData
-            return buffer
+        let byteCount = Int(inNumberFrames) * MemoryLayout<Int16>.size
+        var bufferList = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(
+                mNumberChannels: WirelessMicPacket.channels,
+                mDataByteSize: UInt32(byteCount),
+                mData: UnsafeMutableRawPointer(renderScratch)
+            )
+        )
+
+        let status = AudioUnitRender(unit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, &bufferList)
+        guard status == noErr, let dataPtr = bufferList.mBuffers.mData else {
+            return status
         }
+        let actualBytes = Int(bufferList.mBuffers.mDataByteSize)
+        guard actualBytes > 0 else { return noErr }
 
-        guard convError == nil,
-              status == .haveData || status == .inputRanDry,
-              converted.frameLength > 0,
-              let channelPtr = converted.int16ChannelData?[0] else {
-            return
+        // Copy out of the realtime audio thread immediately so networking never blocks CoreAudio.
+        let pcmChunk = Data(bytes: dataPtr, count: actualBytes)
+        sendQueue.async { [weak self] in
+            self?.enqueueAndSendPCM(pcmChunk)
         }
+        return noErr
+    }
 
-        let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
-        let pcmChunk = Data(bytes: channelPtr, count: byteCount)
-
-        var packetsToSend: [Data] = []
-        var activeConn: NWConnection?
-
-        stateLock.lock()
-        if running, let conn = udpConnection {
-            activeConn = conn
-            accumulator.append(pcmChunk)
-            while accumulator.count >= WirelessMicPacket.frameBytes {
-                let frame = accumulator.prefix(WirelessMicPacket.frameBytes)
-                accumulator.removeFirst(WirelessMicPacket.frameBytes)
-                if let packet = WirelessMicPacket.encode(sequence: sequence, pcmFrame: Data(frame)) {
-                    packetsToSend.append(packet)
-                    sequence &+= 1
-                }
-            }
-            // Prevent unbounded growth if the callback ever stalled.
-            if accumulator.count > WirelessMicPacket.frameBytes * 8 {
-                accumulator.removeAll(keepingCapacity: true)
+    private func enqueueAndSendPCM(_ pcmChunk: Data) {
+        guard running, let conn = udpConnection else { return }
+        accumulator.append(pcmChunk)
+        while accumulator.count >= WirelessMicPacket.frameBytes {
+            let frame = accumulator.prefix(WirelessMicPacket.frameBytes)
+            accumulator.removeFirst(WirelessMicPacket.frameBytes)
+            if let packet = WirelessMicPacket.encode(sequence: sequence, pcmFrame: Data(frame)) {
+                conn.send(content: packet, completion: .contentProcessed { _ in })
+                sequence &+= 1
             }
         }
-        stateLock.unlock()
-
-        guard let conn = activeConn, !packetsToSend.isEmpty else { return }
-        for packet in packetsToSend {
-            conn.send(content: packet, completion: .contentProcessed { _ in })
+        if accumulator.count > WirelessMicPacket.frameBytes * 8 {
+            accumulator.removeAll(keepingCapacity: true)
         }
     }
 
@@ -242,31 +293,26 @@ final class WirelessMicAudioEngine {
         let interruption = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] note in
             self?.handleInterruption(note)
         }
         let routeChange = center.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] note in
             self?.handleRouteChange(note)
         }
-        stateLock.lock()
         observers = [interruption, routeChange]
-        stateLock.unlock()
     }
 
     private func removeAudioSessionObservers() {
-        stateLock.lock()
-        let current = observers
-        observers.removeAll()
-        stateLock.unlock()
         let center = NotificationCenter.default
-        for token in current {
+        for token in observers {
             center.removeObserver(token)
         }
+        observers.removeAll()
     }
 
     private func handleInterruption(_ notification: Notification) {
@@ -276,20 +322,21 @@ final class WirelessMicAudioEngine {
         }
         switch type {
         case .began:
-            stateLock.lock()
-            let currentEngine = engine
-            stateLock.unlock()
-            currentEngine?.pause()
+            if let unit = audioUnit {
+                AudioOutputUnitStop(unit)
+            }
         case .ended:
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-            stateLock.lock()
-            let stillRunning = running
-            let errorHandler = onError
-            stateLock.unlock()
+            var stillRunning = false
+            var errorHandler: (@Sendable (String) -> Void)?
+            sendQueue.sync {
+                stillRunning = self.running
+                errorHandler = self.onError
+            }
             guard stillRunning else { return }
             if options.contains(.shouldResume) {
-                rebuildCaptureGraphAfterRouteOrInterruption(errorHandler: errorHandler)
+                rebuildAudioUnit(errorHandler: errorHandler)
             } else {
                 errorHandler?("麦克风已被系统音频中断，已自动关闭")
             }
@@ -306,34 +353,58 @@ final class WirelessMicAudioEngine {
         guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .override else {
             return
         }
-        stateLock.lock()
-        let stillRunning = running
-        let errorHandler = onError
-        stateLock.unlock()
+        var stillRunning = false
+        var errorHandler: (@Sendable (String) -> Void)?
+        sendQueue.sync {
+            stillRunning = self.running
+            errorHandler = self.onError
+        }
         guard stillRunning else { return }
-        rebuildCaptureGraphAfterRouteOrInterruption(errorHandler: errorHandler)
+        rebuildAudioUnit(errorHandler: errorHandler)
     }
 
-    private func rebuildCaptureGraphAfterRouteOrInterruption(errorHandler: (@Sendable (String) -> Void)?) {
-        stateLock.lock()
-        let oldEngine = engine
-        engine = nil
-        accumulator.removeAll(keepingCapacity: true)
-        stateLock.unlock()
-
-        if let oldEngine {
-            oldEngine.inputNode.removeTap(onBus: 0)
-            oldEngine.stop()
-            oldEngine.reset()
+    private func rebuildAudioUnit(errorHandler: (@Sendable (String) -> Void)?) {
+        teardownAudioUnit()
+        sendQueue.sync {
+            self.accumulator.removeAll(keepingCapacity: true)
         }
-
         do {
-            try AVAudioSession.sharedInstance().setActive(true)
-            try startCaptureGraph()
+            let session = AVAudioSession.sharedInstance()
+            try session.setPreferredSampleRate(WirelessMicPacket.sampleRate)
+            try session.setPreferredIOBufferDuration(0.01)
+            try session.setActive(true)
+            try startAudioUnit()
         } catch {
             errorHandler?("音频设备切换后重启失败，请重新开启麦克风")
         }
     }
+
+    private func checkStatus(_ status: OSStatus, message: String) throws {
+        guard status == noErr else {
+            throw makeError(Int(status), "\(message) (\(status))")
+        }
+    }
+
+    private func makeError(_ code: Int, _ message: String) -> NSError {
+        NSError(domain: "WirelessMicAudioEngine", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+private func wirelessMicAudioUnitInputCallback(
+    inRefCon: UnsafeMutableRawPointer,
+    ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+    inTimeStamp: UnsafePointer<AudioTimeStamp>,
+    inBusNumber: UInt32,
+    inNumberFrames: UInt32,
+    ioData: UnsafeMutablePointer<AudioBufferList>?
+) -> OSStatus {
+    let engine = Unmanaged<WirelessMicAudioEngine>.fromOpaque(inRefCon).takeUnretainedValue()
+    return engine.handleAudioUnitInput(
+        ioActionFlags: ioActionFlags,
+        inTimeStamp: inTimeStamp,
+        inBusNumber: inBusNumber,
+        inNumberFrames: inNumberFrames
+    )
 }
 
 @MainActor

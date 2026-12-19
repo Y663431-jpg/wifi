@@ -61,11 +61,12 @@ class MicPacketAndJitterTests(unittest.TestCase):
         second = jb.pop_frame()
         self.assertEqual(int(np.frombuffer(second, dtype=np.int16)[0]), 501)
 
-        # Push seq 5 skipping seq 4 -> consume seq 2, seq 3, then seq 4 concealed as silence, then seq 5.
+        # Push seq 5 skipping seq 4 -> consume seq 2, seq 3, then seq 4 concealed with smooth fade-out, then seq 5.
         jb.push(5, make_packet(5, 505)[8:])
         self.assertEqual(int(np.frombuffer(jb.pop_frame(), dtype=np.int16)[0]), 502)
         self.assertEqual(int(np.frombuffer(jb.pop_frame(), dtype=np.int16)[0]), 503)
-        self.assertEqual(jb.pop_frame(), b"\x00" * mr.MIC_FRAME_BYTES)  # seq 4 missing
+        concealed = np.frombuffer(jb.pop_frame(), dtype=np.int16)  # seq 4 missing
+        self.assertEqual(int(concealed[-1]), 0)
         self.assertEqual(jb.concealed_frames, 1)
         resumed = jb.pop_frame()  # seq 5 resumes with fade-in
         self.assertEqual(int(np.frombuffer(resumed, dtype=np.int16)[-1]), 505)
@@ -80,6 +81,24 @@ class MicPacketAndJitterTests(unittest.TestCase):
         self.assertGreater(jb.dropped_overflow_packets, 0)
         popped = jb.pop_frame()
         self.assertGreaterEqual(int(np.frombuffer(popped, dtype=np.int16)[-1]), 1010)
+
+    def test_100ms_batched_sender_does_not_stutter_or_overflow(self):
+        jb = mr.AudioJitterBuffer()
+        seq = 0
+        played = []
+        # Simulate 5 consecutive 100ms batches (10 frames per burst) with 10x 10ms pops between bursts.
+        for _batch in range(5):
+            for _ in range(10):
+                jb.push(seq, make_packet(seq, 2000 + seq)[8:])
+                seq += 1
+            for _ in range(10):
+                arr = np.frombuffer(jb.pop_frame(), dtype=np.int16)
+                played.append(int(arr[-1]))
+        self.assertEqual(jb.dropped_overflow_packets, 0)
+        # After initial prefill, all remaining frames should be continuous non-zero audio.
+        non_zero = [v for v in played if v != 0]
+        self.assertGreaterEqual(len(non_zero), 38)
+        self.assertEqual(non_zero, list(range(non_zero[0], non_zero[0] + len(non_zero))))
 
     def test_sequence_wraparound_and_sender_restart(self):
         jb = mr.AudioJitterBuffer(target_frames=2, max_frames=6)

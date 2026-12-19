@@ -25,11 +25,15 @@ MIC_FRAME_SAMPLES = 480  # 10 ms at 48000 Hz
 MIC_FRAME_BYTES = MIC_FRAME_SAMPLES * 2  # 960 bytes (Int16 Mono)
 MIC_PACKET_BYTES = MIC_HEADER_BYTES + MIC_FRAME_BYTES  # 968 bytes (< MTU)
 
-# 40 ms jitter buffer target (within 30~50 ms), capped at 80 ms so latency never accumulates.
+# Adaptive jitter buffer parameters:
+# - Default low-latency prefill: 40 ms (4 frames) for smooth 10ms-paced senders.
+# - Burst headroom up to 240 ms (24 frames) so 100ms batched senders (e.g. iOS installTap)
+#   never suffer periodic overflow cuts while still capping runaway latency.
 DEFAULT_TARGET_FRAMES = 4
-DEFAULT_MAX_FRAMES = 8
-MAX_SEQ_JUMP_FRAMES = 25
-UNDERRUN_RESET_FRAMES = 10
+DEFAULT_MAX_FRAMES = 24
+DEFAULT_TRIM_TO_FRAMES = 12
+MAX_SEQ_JUMP_FRAMES = 50
+UNDERRUN_RESET_FRAMES = 15
 
 
 def _seq_diff(a: int, b: int) -> int:
@@ -51,22 +55,31 @@ def parse_mic_packet(data: bytes) -> Optional[Tuple[int, bytes]]:
 
 
 class AudioJitterBuffer:
-    """Thread-safe 10ms-frame jitter buffer with drop concealment and bounded latency."""
+    """Thread-safe 10ms-frame jitter buffer with burst tolerance, concealment, and bounded latency."""
 
     def __init__(
         self,
         target_frames: int = DEFAULT_TARGET_FRAMES,
         max_frames: int = DEFAULT_MAX_FRAMES,
+        trim_to_frames: int = DEFAULT_TRIM_TO_FRAMES,
     ):
         self.target_frames = max(2, int(target_frames))
-        self.max_frames = max(self.target_frames + 2, int(max_frames))
+        self.max_frames = max(self.target_frames + 4, int(max_frames))
+        self.trim_to_frames = min(self.max_frames - 2, max(self.target_frames, int(trim_to_frames)))
         self._lock = threading.Lock()
         self._frames = {}
         self._play_seq: Optional[int] = None
         self._prefilling = True
         self._missing_streak = 0
         self._last_was_silence = True
+        self._last_frame: Optional[bytes] = None
         self._silence = b"\x00" * MIC_FRAME_BYTES
+
+        # Burst detection: if sender delivers packets in ~100ms bursts (e.g. 8-12 packets
+        # within <15ms), automatically raise prefill watermark to keep continuous playback.
+        self._burst_start_ts = 0.0
+        self._burst_count = 0
+        self._effective_prefill = self.target_frames
 
         # Lightweight stats for diagnostics and tests.
         self.received_packets = 0
@@ -81,13 +94,31 @@ class AudioJitterBuffer:
             self._prefilling = True
             self._missing_streak = 0
             self._last_was_silence = True
+            self._last_frame = None
+            self._burst_start_ts = 0.0
+            self._burst_count = 0
+            self._effective_prefill = self.target_frames
 
     def push(self, seq: int, pcm_bytes: bytes) -> bool:
         if len(pcm_bytes) != MIC_FRAME_BYTES:
             return False
         seq &= 0xFFFFFFFF
+        now = time.monotonic()
         with self._lock:
             self.received_packets += 1
+
+            # Track burstiness to adapt prefill watermark for batched senders without penalizing 10ms senders.
+            if now - self._burst_start_ts <= 0.015:
+                self._burst_count += 1
+            else:
+                self._burst_start_ts = now
+                self._burst_count = 1
+            if self._burst_count >= 7:
+                # Sender is batching ~80-110ms per callback; hold at least one batch + 2 frames margin.
+                needed = min(self.trim_to_frames, max(self.target_frames, self._burst_count + 1))
+                if needed > self._effective_prefill:
+                    self._effective_prefill = needed
+
             if self._play_seq is None:
                 self._play_seq = seq
                 self._prefilling = True
@@ -119,9 +150,10 @@ class AudioJitterBuffer:
 
             self._frames[seq] = pcm_bytes
 
-            # Keep buffered latency tightly bounded by discarding oldest frames on bursts.
+            # Keep buffered latency bounded while allowing normal 100ms Wi-Fi/OS bursts.
             if delta >= self.max_frames or len(self._frames) > self.max_frames:
-                new_play = (seq - self.target_frames + 1) & 0xFFFFFFFF
+                keep = max(self._effective_prefill, self.trim_to_frames)
+                new_play = (seq - keep + 1) & 0xFFFFFFFF
                 if _seq_diff(new_play, self._play_seq) > 0:
                     stale = [k for k in self._frames if _seq_diff(k, new_play) < 0]
                     for k in stale:
@@ -136,10 +168,11 @@ class AudioJitterBuffer:
         with self._lock:
             if self._play_seq is None:
                 self._last_was_silence = True
+                self._last_frame = None
                 return self._silence
 
             if self._prefilling:
-                if len(self._frames) < self.target_frames:
+                if len(self._frames) < self._effective_prefill:
                     self._last_was_silence = True
                     return self._silence
                 self._prefilling = False
@@ -151,6 +184,7 @@ class AudioJitterBuffer:
                 self._missing_streak = 0
                 was_silence = self._last_was_silence
                 self._last_was_silence = False
+                self._last_frame = frame
                 if was_silence and np is not None:
                     # Short 2ms fade-in prevents click/pop when resuming from silence.
                     return self._fade_in(frame)
@@ -158,12 +192,18 @@ class AudioJitterBuffer:
 
             self.concealed_frames += 1
             self._missing_streak += 1
+            was_silence = self._last_was_silence
+            prev = self._last_frame
             self._last_was_silence = True
+            self._last_frame = None
             if self._missing_streak >= UNDERRUN_RESET_FRAMES:
                 self._frames.clear()
                 self._play_seq = None
                 self._prefilling = True
                 self._missing_streak = 0
+            if not was_silence and prev is not None and np is not None:
+                # Smooth 3ms fade-out on the first missing frame prevents harsh click.
+                return self._fade_out_tail(prev)
             return self._silence
 
     @staticmethod
@@ -172,6 +212,14 @@ class AudioJitterBuffer:
         ramp_len = min(96, len(samples))  # 2 ms at 48 kHz
         samples[:ramp_len] *= np.linspace(0.0, 1.0, ramp_len, dtype=np.float32)
         return np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
+
+    @staticmethod
+    def _fade_out_tail(prev_frame: bytes) -> bytes:
+        prev = np.frombuffer(prev_frame, dtype=np.int16).astype(np.float32)
+        out = np.zeros(MIC_FRAME_SAMPLES, dtype=np.float32)
+        ramp_len = min(144, len(prev))  # 3 ms gentle decay to zero
+        out[:ramp_len] = prev[-ramp_len:] * np.linspace(1.0, 0.0, ramp_len, dtype=np.float32)
+        return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
 
 
 def find_cable_input_device(sd_module=None) -> Optional[Tuple[int, str, int]]:
@@ -261,6 +309,7 @@ class WirelessMicReceiver:
         self._thread: Optional[threading.Thread] = None
         self._stream = None
         self._stream_channels = MIC_CHANNELS
+        self._out_residual = None
         self._active = False
         self._device_index: Optional[int] = None
         self._device_name: str = ""
@@ -385,6 +434,7 @@ class WirelessMicReceiver:
             if self._active and self._stream is not None:
                 return True, self._locked_status()
             self.jitter.reset()
+            self._out_residual = None
             if self.dry_run:
                 self._active = True
                 self._last_packet_ts = time.monotonic()
@@ -442,6 +492,7 @@ class WirelessMicReceiver:
             self._active = False
             stream = self._stream
             self._stream = None
+            self._out_residual = None
             self.jitter.reset()
             status = self._locked_status()
 
@@ -482,25 +533,31 @@ class WirelessMicReceiver:
         }
 
     def _audio_callback(self, outdata, frames: int, _time_info, _status) -> None:
-        """PortAudio low-latency output callback: fill outdata with 10ms Int16 PCM."""
+        """PortAudio low-latency output callback: fill outdata with Int16 PCM without dropping samples."""
         if not self._active:
             outdata.fill(0)
             return
 
-        if frames == MIC_FRAME_SAMPLES:
+        if frames == MIC_FRAME_SAMPLES and self._out_residual is None:
             raw = self.jitter.pop_frame()
             mono = np.frombuffer(raw, dtype=np.int16)
         else:
-            # Handle host APIs that occasionally request a non-480 callback size.
             chunks = []
             needed = frames
+            if self._out_residual is not None and len(self._out_residual) > 0:
+                take = min(needed, len(self._out_residual))
+                chunks.append(self._out_residual[:take])
+                self._out_residual = self._out_residual[take:] if take < len(self._out_residual) else None
+                needed -= take
             while needed > 0:
                 raw = self.jitter.pop_frame()
                 arr = np.frombuffer(raw, dtype=np.int16)
                 take = min(needed, len(arr))
                 chunks.append(arr[:take])
+                if take < len(arr):
+                    self._out_residual = arr[take:].copy()
                 needed -= take
-            mono = np.concatenate(chunks)
+            mono = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
         if self._stream_channels == 1:
             outdata[:, 0] = mono
