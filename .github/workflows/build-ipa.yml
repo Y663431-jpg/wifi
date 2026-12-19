@@ -41,6 +41,16 @@ jobs:
           swiftc ios/WifiTouchMouse/Models/DiscoveredHost.swift ios/WifiTouchMouse/Networking/ReconnectTarget.swift tests/reconnect/main.swift -o "$RUNNER_TEMP/test-reconnect"
           "$RUNNER_TEMP/test-reconnect"
 
+      - name: Verify Swift image frames with the Python receiver
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          swiftc -swift-version 5 -parse-as-library \
+            ios/WifiTouchMouse/Networking/ImagePasteTransfer.swift tests/image-paste/main.swift \
+            -o "$RUNNER_TEMP/test-image-paste"
+          "$RUNNER_TEMP/test-image-paste" "$RUNNER_TEMP/image.frames"
+          python3 tests/image-paste/check_frames.py "$RUNNER_TEMP/image.frames"
+
       - name: Install XcodeGen
         timeout-minutes: 5
         run: |

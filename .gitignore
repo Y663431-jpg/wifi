@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *.pyo
+/.venv/
 
 # macOS / Xcode
 .DS_Store
@@ -19,4 +20,5 @@ ios/DerivedData/
 /build/
 /dist/
 *.spec
+!WifiTouchMouseServer.spec
 /app_icon.ico

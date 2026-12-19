@@ -1,0 +1,10 @@
+# Wi-Fi image paste (Pillow) and the existing encrypted screen capture.
+-r requirements-screen.txt
+
+# Optional for Wi-Fi only. Include the original BLE transport in Windows builds.
+winrt-runtime; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Foundation.Collections; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth.GenericAttributeProfile; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"

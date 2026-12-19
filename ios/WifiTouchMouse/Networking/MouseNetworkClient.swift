@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Network
 import UIKit
 
@@ -55,6 +56,7 @@ final class MouseNetworkClient: ObservableObject {
     @Published private(set) var isRightButtonHeld: Bool = false
     @Published private(set) var supportsKeyboardCommands = false
     @Published private(set) var supportsTextEnter = false
+    @Published private(set) var imagePasteSession: UUID?
     @Published private(set) var isMagnifierActive = false
 
     static let lastIPStorageKey = "WifiTouchMouse.lastHostIP"
@@ -81,6 +83,7 @@ final class MouseNetworkClient: ObservableObject {
     private(set) var isAutoConnecting = false
     private var connectionToken = UUID()
     private let textSubmission = RemoteTextSubmission()
+    private let imageTransfer = ImagePasteTransfer()
 
     var lastSavedIP: String {
         UserDefaults.standard.string(forKey: Self.lastIPStorageKey) ?? ""
@@ -333,6 +336,17 @@ final class MouseNetworkClient: ObservableObject {
         sendTCPCommand("paste")
     }
 
+    func sendImage(_ data: Data, session: UUID) async -> ImagePasteResult {
+        // Do not send a photo selected for a previous computer after reconnecting.
+        guard session == imagePasteSession, connectionState.isConnected,
+              let connection = tcpConnection else { return .failed("disconnected") }
+        return await imageTransfer.send(data) { frame, done in
+            connection.send(content: frame, completion: .contentProcessed { error in
+                Task { @MainActor in done(error == nil) }
+            })
+        }
+    }
+
     func sendUndo() {
         guard connectionState.isConnected, supportsKeyboardCommands else { return }
         sendTCPCommand("undo")
@@ -505,6 +519,7 @@ final class MouseNetworkClient: ObservableObject {
                 screen.available = (obj["screen_v2"] as? Bool == true) || (obj["screen_v1"] as? Bool == true)
                 supportsKeyboardCommands = obj["keyboard_input"] as? Bool == true
                 supportsTextEnter = obj["text_enter"] as? Bool == true
+                imagePasteSession = obj["image_paste_v1"] as? Bool == true ? connectionToken : nil
                 isMagnifierActive = obj["zoom_active"] as? Bool == true
                 connectionState = .connected(host: connectedHostIP, displayName: hostname)
                 sendTCPCommand("hello", extra: ["device": UIDevice.current.name])
@@ -515,6 +530,8 @@ final class MouseNetworkClient: ObservableObject {
             case "zoom_status":
                 isMagnifierActive = (obj["active"] as? Bool)
                     ?? ((obj["actual_level"] as? Double ?? 1) > 1.01)
+            case "image_paste_result":
+                imageTransfer.receive(obj)
             case "input_text_result":
                 guard let rawID = obj["id"] as? String, let id = UInt32(rawID) else { continue }
                 let result: RemoteTextResult
@@ -559,6 +576,8 @@ final class MouseNetworkClient: ObservableObject {
     }
 
     private func teardownConnections(resetUserFlag: Bool) {
+        imagePasteSession = nil
+        imageTransfer.disconnected()
         supportsKeyboardCommands = false
         supportsTextEnter = false
         isMagnifierActive = false

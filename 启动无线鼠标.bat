@@ -14,9 +14,15 @@ if not exist "%SCRIPT%" (
 set "PY_EXE="
 set "PYW_EXE="
 
+rem 优先使用项目自己的 Python 环境，确保发图、截图和蓝牙使用同一组依赖
+if exist "%~dp0.venv\Scripts\python.exe" (
+    "%~dp0.venv\Scripts\python.exe" -c "import sys" >nul 2>&1
+    if !errorlevel!==0 set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+)
+
 rem 1. 优先检查系统 py 启动器
 where py >nul 2>&1
-if !errorlevel!==0 (
+if not defined PY_EXE if !errorlevel!==0 (
     py -3 -c "import sys" >nul 2>&1
     if !errorlevel!==0 (
         for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)"') do set "PY_EXE=%%I"
@@ -73,11 +79,17 @@ if /i "%~1"=="--check" (
     echo [自检通过] SCRIPT:   "!SCRIPT!"
     echo [自检通过] PY_EXE:   "!PY_EXE!"
     echo [自检通过] PYW_EXE:  "!PYW_EXE!"
+    "!PY_EXE!" -c "from PIL import Image, ImageOps, BmpImagePlugin, JpegImagePlugin, PngImagePlugin" >nul 2>&1
+    if errorlevel 1 (
+        echo [发图不可用] 请运行 "!PY_EXE!" -m pip install -r server\requirements.txt
+        exit /b 1
+    )
+    echo [自检通过] Pillow JPEG / PNG / BMP
     exit /b 0
 )
 
 rem 先快速做一次语法检查，若脚本有错直接弹窗/停留显示错误
-"!PY_EXE!" -m py_compile "!SCRIPT!"
+"!PY_EXE!" -m py_compile "!SCRIPT!" "%~dp0server\image_paste.py" "%~dp0server\screen_capture.py"
 if errorlevel 1 (
     echo [错误] 服务端脚本检查失败，请查看上方报错信息。
     pause

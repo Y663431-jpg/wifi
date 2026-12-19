@@ -1,5 +1,6 @@
 import SwiftUI
 import Network
+import PhotosUI
 import UIKit
 
 struct ContentView: View {
@@ -9,6 +10,7 @@ struct ContentView: View {
     @StateObject private var client = MouseNetworkClient()
     @StateObject private var bleClient = BluetoothMouseClient()
     @StateObject private var discovery = LanDiscoveryService()
+    @StateObject private var imagePaste = ImagePasteModel()
     @ObservedObject private var hapticManager = HapticManager.shared
 
     @AppStorage("WifiTouchMouse.transportMode") private var transportModeRaw: String = TransportMode.wifi.rawValue
@@ -129,6 +131,7 @@ struct ContentView: View {
             trackpadArea
                 .frame(minHeight: 110, maxHeight: .infinity)
                 .layoutPriority(1)
+                .overlay(alignment: .bottom) { imagePasteNotice }
             bottomControlDeck
         }
         .padding(.horizontal, 12)
@@ -204,6 +207,7 @@ struct ContentView: View {
                     bleClient.refreshMagnifierStatus()
                 }
             case .inactive, .background:
+                if newPhase == .background { imagePaste.didEnterBackground() }
                 UIApplication.shared.isIdleTimerDisabled = false
                 touchGlowNormalized = nil
                 discovery.stopScan()
@@ -590,6 +594,7 @@ struct ContentView: View {
                 HStack(spacing: 7) {
                     liquidActionButton("复制", icon: "doc.on.doc", shortcut: true, action: sendCopy)
                     liquidActionButton("粘贴", icon: "doc.on.clipboard", shortcut: true, action: sendPaste)
+                    imagePasteButton
                     liquidActionButton("撤回", icon: "arrow.uturn.backward", shortcut: true, action: sendUndo)
                         .disabled(!supportsKeyboardCommands)
                         .accessibilityHint(supportsKeyboardCommands ? "向电脑发送 Ctrl+Z" : "请更新电脑接收端")
@@ -644,6 +649,11 @@ struct ContentView: View {
             }
         }
         .disabled(!activeIsConnected || scenePhase != .active)
+        .photosPicker(isPresented: $imagePaste.showingPicker, selection: $imagePaste.selection,
+                      matching: .images, preferredItemEncoding: .current)
+        .onChange(of: imagePaste.selection) { _, item in
+            if let item { imagePaste.picked(item, client: client) }
+        }
         .overlay(alignment: .trailing) {
             LinearGradient(colors: [edgeColor.opacity(0), edgeColor], startPoint: .leading, endPoint: .trailing)
                 .frame(width: 28)
@@ -652,6 +662,55 @@ struct ContentView: View {
                 .animation(.easeOut(duration: 0.18), value: showsShortcutFade)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+        }
+    }
+
+    private var imagePasteButton: some View {
+        let press = LongPressGesture(minimumDuration: 0.45, maximumDistance: 10)
+            .exclusively(before: TapGesture())
+            .onEnded { value in
+                switch value {
+                case .first: beginImagePaste(fromAlbum: true)
+                case .second: beginImagePaste(fromAlbum: false)
+                }
+            }
+        return Label("发图", systemImage: "photo")
+            .labelStyle(ShortcutLabelStyle())
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color.primary)
+            .opacity(imagePaste.busy ? 0 : 1)
+            .frame(maxHeight: .infinity)
+            .overlay { if imagePaste.busy { ProgressView().controlSize(.small) } }
+            .contentShape(Capsule())
+            .adaptiveGlass(.regular, tint: imagePaste.busy ? .cyan.opacity(0.25) : nil,
+                           interactive: true, in: .capsule, isDark: isDark)
+            .opacity(activeIsConnected ? 1 : 0.45)
+            .simultaneousGesture(press)
+            .disabled(imagePaste.busy)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(imagePaste.busy ? "正在发图" : "发图")
+            .accessibilityHint("轻点优先发送剪贴板图片，长按从相册选择")
+            .accessibilityAction { beginImagePaste(fromAlbum: false) }
+            .accessibilityAction(named: "从相册选择") { beginImagePaste(fromAlbum: true) }
+    }
+
+    private func beginImagePaste(fromAlbum: Bool) {
+        guard activeIsConnected, scenePhase == .active else { return }
+        imagePaste.begin(client: client, wifi: transportMode == .wifi, fromAlbum: fromAlbum)
+    }
+
+    @ViewBuilder
+    private var imagePasteNotice: some View {
+        if let notice = imagePaste.notice {
+            Text(notice)
+                .font(.footnote.weight(.medium))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 9)
+                .adaptiveGlass(.regular, in: .capsule, isDark: isDark)
+                .padding(12)
+                .allowsHitTesting(false)
         }
     }
 

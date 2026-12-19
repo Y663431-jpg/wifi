@@ -29,7 +29,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>仅在你点击保存时，将电脑截图添加到相册。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>无线触控板需要访问本地网络，用于自动发现并连接同一 Wi-Fi 下的 Windows 电脑以控制鼠标。</string>
+	<string>用于发现并连接同一 Wi-Fi 下的电脑，控制鼠标和键盘、传送你选择的图片与电脑截图。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

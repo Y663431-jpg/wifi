@@ -2,13 +2,18 @@
 # -*- coding: utf-8 -*-
 """
 WifiTouchMouse - Windows 局域网无线触控板接收端
-截图功能使用 Pillow 和 cryptography。
+发图使用 Pillow，截图另需 cryptography。
 
 通信协议：
 - UDP 50002: 局域网自动发现（收到 "DISCOVER_WIFI_MOUSE" 回复主机名、IP、端口 JSON）
 - UDP 50000: 高频相对位移与平滑滚轮滚动（非阻塞极速响应）
-- TCP 50001: 点击、按下、抬起、拖拽等可靠事件（开启 TCP_NODELAY，按行 JSON，断连自动防卡键）
+- TCP 50001: 按行 JSON 控制指令，image_paste 头后紧跟 length 字节的图片分块
 """
+
+if __package__:
+    from . import image_paste
+else:
+    import image_paste
 
 try:
     from screen_capture import SCREEN_CAPTURE_AVAILABLE, ScreenSession
@@ -47,7 +52,7 @@ BLE_INFO_CHAR_UUID = "7F3A0004-9B4C-4E1A-A8F0-5C6D7E8F9A01"
 
 DISCOVER_MAGIC = "DISCOVER_WIFI_MOUSE"
 SERVICE_NAME = "WIFI_TOUCH_MOUSE"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 ZOOM_LEVELS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
 MONITOR_DEFAULTTONEAREST = 2
@@ -594,7 +599,7 @@ class WindowsMouseController:
         inp.ki.dwFlags = flags
         return inp
 
-    def _send_control_shortcut(self, virtual_key: int) -> None:
+    def _send_control_shortcut(self, virtual_key: int) -> bool:
         control_up = self._make_key_input(VK_CONTROL, KEYEVENTF_KEYUP)
         key_up = self._make_key_input(virtual_key, KEYEVENTF_KEYUP)
         with self._state_lock:
@@ -605,12 +610,13 @@ class WindowsMouseController:
                 self._send_inputs(key_up, control_up)
             elif sent in (1, 3):
                 self._send_inputs(control_up)
+            return sent == 4
 
     def copy(self) -> None:
         self._send_control_shortcut(VK_C)
 
-    def paste(self) -> None:
-        self._send_control_shortcut(VK_V)
+    def paste(self) -> bool:
+        return self._send_control_shortcut(VK_V)
 
     def undo(self) -> None:
         self._send_control_shortcut(VK_Z)
@@ -1321,6 +1327,12 @@ class WifiMouseServer:
         self._ble_text_finished = deque(maxlen=64)
         self.screen_session = ScreenSession(log_cb=self._log) if ScreenSession is not None else None
         self.status_log = queue.Queue(maxsize=200)
+        self.clipboard = None
+        if not self.mouse.dry_run and image_paste.Image is not None:
+            try:
+                self.clipboard = image_paste.WindowsClipboard()
+            except (AttributeError, OSError) as exc:
+                self._log(f"无法初始化发图功能：{exc}")
         self.mouse._on_send_error = self._handle_send_error
         self.mouse._info_log_cb = self._log
 
@@ -1587,6 +1599,7 @@ class WifiMouseServer:
                 "cmd": "welcome",
                 "screen_v1": screen_ready,
                 "screen_v2": screen_ready,
+                "image_paste_v1": self.clipboard is not None,
                 "hostname": self.hostname,
                 "version": APP_VERSION,
                 "keyboard_input": True,
@@ -1597,28 +1610,54 @@ class WifiMouseServer:
         except OSError:
             pass
 
-        buffer = b""
-        conn.settimeout(1.0)
-
+        buffer = bytearray()
+        upload = None
         try:
-            while not self._stop_event.is_set():
+            conn.settimeout(1.0)
+            while self._current_client(conn):
+                if upload is not None:
+                    upload.check_timeout()
                 try:
-                    chunk = conn.recv(4096)
+                    chunk = conn.recv(image_paste.CHUNK_BYTES)
                 except socket.timeout:
                     continue
-                except OSError:
-                    break
-
                 if not chunk:
+                    if upload is not None:
+                        raise image_paste.FrameError("truncated")
                     break
 
-                buffer += chunk
-                while b"\n" in buffer:
-                    raw_line, buffer = buffer.split(b"\n", 1)
-                    line = raw_line.decode("utf-8", errors="ignore").strip()
-                    if not line:
+                buffer.extend(chunk)
+                while self._current_client(conn):
+                    end = buffer.find(b"\n")
+                    if end > 65536 or (end < 0 and len(buffer) > 65536):
+                        raise image_paste.FrameError("invalid")
+                    if end < 0:
+                        break
+                    line = buffer[:end].decode("utf-8").strip()
+                    del buffer[:end + 1]
+                    cmd, msg = self._parse_control_line(line)
+                    if cmd != "image_paste":
+                        if cmd:
+                            self._dispatch_control_command(cmd, msg, conn=conn)
                         continue
-                    self._process_tcp_command(conn, line)
+
+                    # Never split or UTF-8 decode the binary body. A following command
+                    # can share the same recv() as the tail of this frame.
+                    if upload is None:
+                        target = self.clipboard.user.GetForegroundWindow() if self.clipboard else None
+                        upload = image_paste.ImageUpload(msg.get("id"), target)
+                    if self.clipboard is None:
+                        raise image_paste.FrameError("unavailable")
+                    if upload.receive(msg, conn, buffer):
+                        self._finish_image(conn, upload)
+                        upload = None
+        except image_paste.FrameError as exc:
+            # Invalid lengths/timeouts lose framing. Reconnect instead of interpreting
+            # arbitrary image bytes as keystrokes.
+            if upload is not None and self._current_client(conn):
+                self._image_reply(conn, upload.id, str(exc))
+        except (OSError, UnicodeError):
+            pass
         finally:
             try:
                 conn.close()
@@ -1636,6 +1675,27 @@ class WifiMouseServer:
                 if self.mouse.release_all_buttons():
                     self._log("连接断开，已自动释放按住的鼠标按键（防卡键）")
                 self._log(f"手机已断开：{client_ip}")
+
+    def _current_client(self, conn):
+        return self.active_tcp_conn is conn and not self._stop_event.is_set()
+
+    def _image_reply(self, conn, request_id, reason):
+        self._send_tcp_reply(conn, {
+            "cmd": "image_paste_result", "id": request_id, "ok": not reason, "reason": reason,
+        })
+
+    def _finish_image(self, conn, upload):
+        self.packet_count += 1
+        self.last_activity_ts = time.time()
+        try:
+            reason = self.clipboard.paste(upload, self.mouse.paste, lambda: self._current_client(conn))
+        except Exception as exc:
+            self._log(f"发图处理异常：{type(exc).__name__}")
+            reason = "failed"
+        if self._current_client(conn):
+            self._image_reply(conn, upload.id, reason)
+            if not reason:
+                self._log(f"收到手机图片（{max(1, upload.size // 1024)} KB），已执行粘贴")
 
     def on_ble_connected(self, device_name: str = "") -> None:
         log_new = False
@@ -1755,22 +1815,22 @@ class WifiMouseServer:
 
     def handle_ble_command(self, line: str) -> Optional[bytes]:
         """处理 BLE 可靠控制通道发来的点击、快捷键、握手与断开指令。"""
-        return self._dispatch_control_command(line, is_ble=True)
+        cmd, msg = self._parse_control_line(line)
+        if cmd and cmd != "image_paste":
+            return self._dispatch_control_command(cmd, msg, is_ble=True)
+        return None
 
-    def _process_tcp_command(self, conn: socket.socket, line: str) -> None:
-        self._dispatch_control_command(line, conn=conn, is_ble=False)
-
-    def _dispatch_control_command(self, line: str, conn=None, is_ble: bool = False) -> Optional[bytes]:
+    @staticmethod
+    def _parse_control_line(line: str) -> tuple:
+        if not line.startswith("{"):
+            return line, {}
         try:
-            if line[0] == "{":
-                msg = json.loads(line)
-                cmd = msg.get("cmd") or msg.get("t") or ""
-            else:
-                msg = {}
-                cmd = line
-        except Exception:
-            return
+            msg = json.loads(line)
+            return msg.get("cmd") or msg.get("t") or "", msg
+        except (ValueError, RecursionError):
+            return "", {}
 
+    def _dispatch_control_command(self, cmd: str, msg: dict, conn=None, is_ble: bool = False) -> Optional[bytes]:
         if is_ble and cmd != "bye":
             with self._lock:
                 if not self.ble_connected:
