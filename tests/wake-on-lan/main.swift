@@ -37,7 +37,8 @@ for invalidMAC in ["", "E8-9C-25-DD-55", "E8-9C-25-DD-55-GG", "E8-9C-25-DD-55-71
 }
 
 // 4. 验证单播 IPv4 校验与广播地址拦截
-precondition(try WakeOnLanPacket.validateUnicastIP(" 192.168.0.112 ") == "192.168.0.112")
+let validatedIP = try WakeOnLanPacket.validateUnicastIP(" 192.168.0.112 ")
+precondition(validatedIP == "192.168.0.112")
 
 var broadcastRejected = false
 do {
@@ -58,8 +59,10 @@ for invalidIP in ["", "0.0.0.0", "192.168.0.256", "192.168.0", "192.168.01.112",
 }
 
 // 5. 验证端口范围
-precondition(try WakeOnLanPacket.validatePort(string: "9") == 9)
-precondition(try WakeOnLanPacket.validatePort(string: "65535") == 65535)
+let validatedPort9 = try WakeOnLanPacket.validatePort(string: "9")
+let validatedPortMax = try WakeOnLanPacket.validatePort(string: "65535")
+precondition(validatedPort9 == 9)
+precondition(validatedPortMax == 65535)
 for invalidPort in ["", "0", "-1", "65536", "abc"] {
     var threw = false
     do {

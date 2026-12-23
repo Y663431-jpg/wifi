@@ -10,12 +10,12 @@ on:
       runner:
         description: "macOS Runner label"
         required: false
-        default: "macos-26-intel"
+        default: "macos-26"
 
 jobs:
   build-ipa:
     name: Compile WifiTouchMouse.ipa
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
 
     steps:
       - name: Checkout repository
