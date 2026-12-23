@@ -41,6 +41,11 @@ jobs:
           swiftc ios/WifiTouchMouse/Models/DiscoveredHost.swift ios/WifiTouchMouse/Networking/ReconnectTarget.swift tests/reconnect/main.swift -o "$RUNNER_TEMP/test-reconnect"
           "$RUNNER_TEMP/test-reconnect"
 
+      - name: Test Wake-on-LAN magic packet and validation
+        run: |
+          swiftc -swift-version 5 ios/WifiTouchMouse/Networking/WakeOnLanService.swift tests/wake-on-lan/main.swift -o "$RUNNER_TEMP/test-wol"
+          "$RUNNER_TEMP/test-wol"
+
       - name: Verify Swift image frames with the Python receiver
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -103,7 +108,17 @@ jobs:
             echo "Error: CFBundleIcons missing from compiled Info.plist!"
             exit 1
           fi
-          echo "AppIcon verification passed!"
+          if ! /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
+            echo "Error: NSLocalNetworkUsageDescription missing from compiled Info.plist!"
+            exit 1
+          fi
+          if [ -d "$APP_PATH/Metadata.appintents" ]; then
+            echo "AppIntents metadata verified: $APP_PATH/Metadata.appintents"
+          else
+            echo "Error: Metadata.appintents was not generated in $APP_PATH!"
+            exit 1
+          fi
+          echo "AppIcon, Info.plist, and AppIntents verification passed!"
 
       - name: Package WifiTouchMouse.ipa
         run: |

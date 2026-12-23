@@ -12,6 +12,7 @@ struct ContentView: View {
     @StateObject private var discovery = LanDiscoveryService()
     @StateObject private var imagePaste = ImagePasteModel()
     @StateObject private var wirelessMic = WirelessMicController()
+    @StateObject private var wakeOnLan = WakeOnLanController()
     @ObservedObject private var hapticManager = HapticManager.shared
 
     @AppStorage("WifiTouchMouse.transportMode") private var transportModeRaw: String = TransportMode.wifi.rawValue
@@ -129,6 +130,7 @@ struct ContentView: View {
         VStack(spacing: 10) {
             brandHeader
             topStatusBar
+            wakeComputerBanner
             trackpadArea
                 .frame(minHeight: 110, maxHeight: .infinity)
                 .layoutPriority(1)
@@ -201,6 +203,7 @@ struct ContentView: View {
             case .active:
                 UIApplication.shared.isIdleTimerDisabled = true
                 HapticManager.shared.prepareAll()
+                wakeOnLan.reloadFromDefaults()
                 activateCurrentTransport()
                 if transportMode == .wifi {
                     client.refreshMagnifierStatus()
@@ -344,6 +347,129 @@ struct ContentView: View {
         .padding(.trailing, 4)
         .padding(.vertical, 3)
         .adaptiveGlass(.regular, in: .roundedRect(20), isDark: isDark)
+    }
+
+    // MARK: - 主界面显眼大尺寸「唤醒电脑」按钮（高对比度 + VoiceOver 旁白优化 + 液态玻璃）
+
+    private var wakeComputerBanner: some View {
+        let tintColor: Color = {
+            switch wakeOnLan.phase {
+            case .idle:
+                return isDark
+                    ? Color(red: 0.04, green: 0.62, blue: 0.36)
+                    : Color(red: 0.02, green: 0.48, blue: 0.27)
+            case .sending:
+                return isDark
+                    ? Color(red: 0.08, green: 0.56, blue: 0.86)
+                    : Color(red: 0.04, green: 0.45, blue: 0.78)
+            case .succeeded:
+                return isDark
+                    ? Color(red: 0.08, green: 0.68, blue: 0.38)
+                    : Color(red: 0.04, green: 0.54, blue: 0.29)
+            case .failed:
+                return isDark
+                    ? Color(red: 0.86, green: 0.20, blue: 0.22)
+                    : Color(red: 0.78, green: 0.12, blue: 0.16)
+            }
+        }()
+
+        let titleText: String = {
+            switch wakeOnLan.phase {
+            case .idle:
+                return "唤醒电脑"
+            case .sending:
+                return "正在唤醒电脑…"
+            case .succeeded:
+                return "已发送唤醒信号"
+            case .failed:
+                return "唤醒失败，点此重试"
+            }
+        }()
+
+        let subtitleText: String = {
+            switch wakeOnLan.phase {
+            case .idle:
+                return wakeOnLan.displayTargetIP
+            case .sending:
+                return "UDP 单播"
+            case .succeeded:
+                return wakeOnLan.displayTargetIP
+            case .failed:
+                return "请检查 Wi-Fi 与权限"
+            }
+        }()
+
+        let iconName: String = {
+            switch wakeOnLan.phase {
+            case .idle, .sending:
+                return "power"
+            case .succeeded:
+                return "checkmark.circle.fill"
+            case .failed:
+                return "exclamationmark.triangle.fill"
+            }
+        }()
+
+        let accessibilityValueText: String = {
+            switch wakeOnLan.phase {
+            case .idle:
+                return "准备就绪，目标地址 \(wakeOnLan.displayTargetIP)"
+            case .sending:
+                return "正在发送唤醒信号"
+            case .succeeded(let message):
+                return message
+            case .failed(let message):
+                return "失败，\(message)"
+            }
+        }()
+
+        return AdaptiveGlassContainer(spacing: 8) {
+            Button {
+                wakeOnLan.wakeComputer()
+            } label: {
+                HStack(spacing: 12) {
+                    Group {
+                        if wakeOnLan.isSending {
+                            ProgressView()
+                                .tint(.white)
+                                .controlSize(.regular)
+                        } else {
+                            Image(systemName: iconName)
+                                .font(.system(size: 20, weight: .bold))
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
+
+                    Text(titleText)
+                        .font(.system(size: 18, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    Spacer(minLength: 6)
+
+                    Text(subtitleText)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.22), in: Capsule())
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 48)
+                .contentShape(Capsule())
+            }
+            .adaptiveWakeButtonStyle(tint: tintColor)
+            .disabled(wakeOnLan.isSending)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("唤醒电脑")
+            .accessibilityValue(accessibilityValueText)
+            .accessibilityHint("通过局域网 UDP 单播发送 102 字节魔术包远程开启电脑")
+        }
     }
 
     private var connectionSummary: String {
@@ -754,7 +880,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var imagePasteNotice: some View {
-        if let notice = imagePaste.notice ?? wirelessMic.notice {
+        if let notice = imagePaste.notice ?? wirelessMic.notice ?? wakeOnLan.notice {
             Text(notice)
                 .font(.footnote.weight(.medium))
                 .multilineTextAlignment(.center)
@@ -1048,6 +1174,81 @@ struct ContentView: View {
                     Text(hapticManager.strength.summary)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    HStack {
+                        Text("目标 IP（单播）")
+                        Spacer(minLength: 12)
+                        TextField(WakeOnLanConfig.defaultIP, text: $wakeOnLan.ipInput)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .font(.body.monospaced())
+                            .accessibilityLabel("唤醒目标单播 IP 地址")
+                    }
+
+                    HStack {
+                        Text("目标 MAC")
+                        Spacer(minLength: 12)
+                        TextField(WakeOnLanConfig.defaultMAC, text: $wakeOnLan.macInput)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.asciiCapable)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.characters)
+                            .font(.body.monospaced())
+                            .accessibilityLabel("唤醒目标电脑 MAC 地址")
+                    }
+
+                    HStack {
+                        Text("UDP 端口")
+                        Spacer(minLength: 12)
+                        TextField(String(WakeOnLanConfig.defaultPort), text: $wakeOnLan.portInput)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numberPad)
+                            .autocorrectionDisabled()
+                            .font(.body.monospaced())
+                            .accessibilityLabel("唤醒目标 UDP 端口")
+                    }
+
+                    if let validationError = wakeOnLan.validationError {
+                        Text(validationError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    } else if case .succeeded(let message) = wakeOnLan.phase {
+                        Label(message, systemImage: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.green)
+                    } else if case .failed(let message) = wakeOnLan.phase {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+
+                    Button {
+                        wakeOnLan.wakeComputer()
+                    } label: {
+                        HStack {
+                            Label(
+                                wakeOnLan.isSending ? "正在发送唤醒信号…" : "立即测试唤醒电脑",
+                                systemImage: "power"
+                            )
+                            Spacer()
+                            if wakeOnLan.isSending {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(wakeOnLan.isSending || wakeOnLan.validationError != nil)
+
+                    Button("恢复默认唤醒参数", role: .destructive) {
+                        wakeOnLan.resetToDefaults()
+                    }
+                } header: {
+                    Text("远程唤醒（Wake-on-LAN）")
+                } footer: {
+                    Text("使用标准 102 字节 UDP 单播魔术包唤醒电脑，无需广播权限。可直接对 Siri 说「用无线触控板打开电脑」，或在「快捷指令」App 中调用「唤醒电脑」。")
                 }
 
                 Section {
@@ -1600,6 +1801,21 @@ private extension View {
                     x: 0,
                     y: 2
                 )
+        }
+    }
+
+    @ViewBuilder
+    func adaptiveWakeButtonStyle(tint: Color) -> some View {
+        if #available(iOS 26.0, *) {
+            self
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .tint(tint)
+        } else {
+            self
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(tint)
         }
     }
 
