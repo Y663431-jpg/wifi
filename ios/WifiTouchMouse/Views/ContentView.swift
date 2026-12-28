@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var touchGlowNormalized: CGPoint? = nil
     @State private var suppressNextDisconnectWarning: Bool = false
     @State private var releasedDragOnLeftPress: Bool = false
+    @State private var wakeShakeTrigger: CGFloat = 0
 
     private var isDark: Bool {
         colorScheme == .dark
@@ -62,6 +63,24 @@ struct ContentView: View {
 
     private var activeIsConnected: Bool {
         activeConnectionState.isConnected
+    }
+
+    private var shouldShowWakeBanner: Bool {
+        !activeIsConnected
+    }
+
+    private var wakeBannerTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .move(edge: .top)
+                .combined(with: .opacity)
+                .combined(with: .scale(scale: 0.92, anchor: .top)),
+            removal: .move(edge: .top)
+                .combined(with: .opacity)
+                .combined(with: .scale(scale: 0.88, anchor: .top))
+        )
     }
 
     private var isMagnifierActive: Bool {
@@ -130,13 +149,21 @@ struct ContentView: View {
         VStack(spacing: 10) {
             brandHeader
             topStatusBar
-            wakeComputerBanner
+            if shouldShowWakeBanner {
+                wakeComputerBanner
+                    .transition(wakeBannerTransition)
+                    .zIndex(1)
+            }
             trackpadArea
                 .frame(minHeight: 110, maxHeight: .infinity)
                 .layoutPriority(1)
                 .overlay(alignment: .bottom) { imagePasteNotice }
             bottomControlDeck
         }
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.2) : .spring(duration: 0.52, bounce: 0.18),
+            value: shouldShowWakeBanner
+        )
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .safeAreaPadding(.bottom, 8)
@@ -229,6 +256,7 @@ struct ContentView: View {
                 wirelessMic.stopForDisconnect(showNotice: true)
             }
             if newState.isConnected && !oldState.isConnected {
+                wakeOnLan.handleHostConnected()
                 HapticManager.shared.notifyConnected()
             } else if case .failed = newState, transportMode != .wifi || !client.isAutoConnecting {
                 if case .failed = oldState {
@@ -241,6 +269,13 @@ struct ContentView: View {
                     suppressNextDisconnectWarning = false
                 } else {
                     HapticManager.shared.notifyDisconnected()
+                }
+            }
+        }
+        .onChange(of: wakeOnLan.phase) { _, newPhase in
+            if case .failed = newPhase, !reduceMotion {
+                withAnimation(.easeInOut(duration: 0.36)) {
+                    wakeShakeTrigger += 1
                 }
             }
         }
@@ -428,7 +463,9 @@ struct ContentView: View {
                 wakeOnLan.wakeComputer()
             } label: {
                 HStack(spacing: 12) {
-                    Group {
+                    ZStack {
+                        WakePulseRing(phase: wakeOnLan.phase, reduceMotion: reduceMotion)
+
                         if wakeOnLan.isSending {
                             ProgressView()
                                 .tint(.white)
@@ -436,15 +473,17 @@ struct ContentView: View {
                         } else {
                             Image(systemName: iconName)
                                 .font(.system(size: 20, weight: .bold))
+                                .contentTransition(.symbolEffect(.replace.downUp))
                         }
                     }
-                    .frame(width: 24, height: 24)
+                    .frame(width: 26, height: 26)
                     .accessibilityHidden(true)
 
                     Text(titleText)
                         .font(.system(size: 18, weight: .bold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .contentTransition(.interpolate)
 
                     Spacer(minLength: 6)
 
@@ -452,6 +491,7 @@ struct ContentView: View {
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
+                        .contentTransition(.interpolate)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Color.black.opacity(0.22), in: Capsule())
@@ -460,9 +500,18 @@ struct ContentView: View {
                 .padding(.horizontal, 14)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 48)
+                .overlay {
+                    WakeBannerShimmerOverlay(phase: wakeOnLan.phase, reduceMotion: reduceMotion)
+                }
+                .clipShape(Capsule())
                 .contentShape(Capsule())
             }
             .adaptiveWakeButtonStyle(tint: tintColor)
+            .modifier(WakeShakeEffect(shakes: wakeShakeTrigger))
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.2) : .snappy(duration: 0.32),
+                value: wakeOnLan.phase
+            )
             .disabled(wakeOnLan.isSending)
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
@@ -2018,5 +2067,162 @@ private struct OpeningGlass: View {
             }
             .onAppear { withAnimation(.spring(duration:0.31,bounce:0.16)) { signal = true } }
         }
+    }
+}
+
+// MARK: - 唤醒按钮微交互动效（脉冲光环、液态扫光与失败轻抖）
+
+private struct WakePulseRing: View {
+    let phase: WakeOnLanController.Phase
+    let reduceMotion: Bool
+
+    @State private var ringScale: CGFloat = 0.85
+    @State private var ringOpacity: Double = 0
+
+    private var phaseKey: Int {
+        switch phase {
+        case .idle: return 0
+        case .sending: return 1
+        case .succeeded: return 2
+        case .failed: return 3
+        }
+    }
+
+    var body: some View {
+        Circle()
+            .stroke(Color.white.opacity(ringOpacity), lineWidth: 1.8)
+            .frame(width: 24, height: 24)
+            .scaleEffect(ringScale)
+            .allowsHitTesting(false)
+            .task(id: "\(phaseKey)-\(reduceMotion)") {
+                ringScale = 0.85
+                ringOpacity = 0
+                guard !reduceMotion else { return }
+
+                switch phaseKey {
+                case 0:
+                    while !Task.isCancelled {
+                        ringScale = 0.85
+                        ringOpacity = 0.45
+                        withAnimation(.easeOut(duration: 1.45)) {
+                            ringScale = 1.65
+                            ringOpacity = 0
+                        }
+                        try? await Task.sleep(for: .seconds(2.4))
+                    }
+                case 1:
+                    while !Task.isCancelled {
+                        ringScale = 0.82
+                        ringOpacity = 0.72
+                        withAnimation(.easeOut(duration: 0.72)) {
+                            ringScale = 1.85
+                            ringOpacity = 0
+                        }
+                        try? await Task.sleep(for: .milliseconds(800))
+                    }
+                case 2:
+                    ringScale = 0.85
+                    ringOpacity = 0.85
+                    withAnimation(.easeOut(duration: 0.55)) {
+                        ringScale = 2.05
+                        ringOpacity = 0
+                    }
+                default:
+                    break
+                }
+            }
+    }
+}
+
+private struct WakeBannerShimmerOverlay: View {
+    let phase: WakeOnLanController.Phase
+    let reduceMotion: Bool
+
+    @State private var progress: CGFloat = -0.35
+
+    private var phaseKey: Int {
+        switch phase {
+        case .idle: return 0
+        case .sending: return 1
+        case .succeeded: return 2
+        case .failed: return 3
+        }
+    }
+
+    private var peakOpacity: Double {
+        switch phaseKey {
+        case 1: return 0.34
+        case 2: return 0.38
+        default: return 0.17
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            if !reduceMotion && phaseKey != 3 {
+                let bandWidth = max(68, geo.size.width * 0.32)
+                let travel = geo.size.width + bandWidth * 2
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        Color.white.opacity(peakOpacity),
+                        .clear
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: bandWidth, height: geo.size.height * 2.2)
+                .rotationEffect(.degrees(16))
+                .offset(x: -bandWidth + progress * travel, y: -geo.size.height * 0.6)
+                .blendMode(.plusLighter)
+            }
+        }
+        .allowsHitTesting(false)
+        .task(id: "\(phaseKey)-\(reduceMotion)") {
+            progress = -0.35
+            guard !reduceMotion else { return }
+
+            switch phaseKey {
+            case 0:
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1.8))
+                    guard !Task.isCancelled else { break }
+                    progress = -0.35
+                    withAnimation(.easeInOut(duration: 1.15)) {
+                        progress = 1.35
+                    }
+                    try? await Task.sleep(for: .seconds(1.6))
+                }
+            case 1:
+                while !Task.isCancelled {
+                    progress = -0.35
+                    withAnimation(.linear(duration: 0.85)) {
+                        progress = 1.35
+                    }
+                    try? await Task.sleep(for: .milliseconds(900))
+                }
+            case 2:
+                progress = -0.35
+                withAnimation(.easeOut(duration: 0.65)) {
+                    progress = 1.35
+                }
+            default:
+                break
+            }
+        }
+    }
+}
+
+private struct WakeShakeEffect: GeometryEffect {
+    var shakes: CGFloat
+
+    var animatableData: CGFloat {
+        get { shakes }
+        set { shakes = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let translation = sin(shakes * .pi * 4) * 6
+        return ProjectionTransform(CGAffineTransform(translationX: translation, y: 0))
     }
 }

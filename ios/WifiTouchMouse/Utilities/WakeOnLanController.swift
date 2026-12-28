@@ -75,6 +75,15 @@ final class WakeOnLanController: ObservableObject {
         showNotice("已恢复默认唤醒参数（\(WakeOnLanConfig.defaultIP):\(WakeOnLanConfig.defaultPort)）")
     }
 
+    /// 电脑上线连上后清理唤醒过程态，确保下次关机重新展示按钮时回到初始待机状态
+    func handleHostConnected() {
+        resetPhaseTask?.cancel()
+        resetPhaseTask = nil
+        if phase != .idle {
+            phase = .idle
+        }
+    }
+
     func wakeComputer() {
         guard !isSending else { return }
 
