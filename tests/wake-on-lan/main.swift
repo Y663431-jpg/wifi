@@ -37,9 +37,12 @@ for invalidMAC in ["", "E8-9C-25-DD-55", "E8-9C-25-DD-55-GG", "E8-9C-25-DD-55-71
 }
 
 // 4. 验证目标 IPv4 校验（允许子网广播、受限广播 255.255.255.255 及单播地址）
-precondition(try WakeOnLanPacket.validateTargetIP(" 192.168.0.112 ") == "192.168.0.112")
-precondition(try WakeOnLanPacket.validateTargetIP("192.168.0.255") == "192.168.0.255")
-precondition(try WakeOnLanPacket.validateTargetIP("255.255.255.255") == "255.255.255.255")
+let validatedUnicast = try WakeOnLanPacket.validateTargetIP(" 192.168.0.112 ")
+precondition(validatedUnicast == "192.168.0.112")
+let validatedSubnetBroadcast = try WakeOnLanPacket.validateTargetIP("192.168.0.255")
+precondition(validatedSubnetBroadcast == "192.168.0.255")
+let validatedLimitedBroadcast = try WakeOnLanPacket.validateTargetIP("255.255.255.255")
+precondition(validatedLimitedBroadcast == "255.255.255.255")
 
 for invalidIP in ["", "0.0.0.0", "192.168.0.256", "192.168.0", "192.168.01.112", "example.com"] {
     var threw = false
