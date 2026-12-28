@@ -103,7 +103,7 @@ final class WakeOnLanController: ObservableObject {
             do {
                 let result = try await WakeOnLanSender.sendMagicPacket(config: config)
                 guard let self, !Task.isCancelled else { return }
-                let message = "已发送唤醒信号至 \(result.ip):\(result.port)"
+                let message = "已广播唤醒信号至 \(result.ip):\(result.port)"
                 self.phase = .succeeded(message)
                 HapticManager.shared.notifyConnected()
                 self.showNotice(message, duration: 3.5)
@@ -122,7 +122,7 @@ final class WakeOnLanController: ObservableObject {
     }
 
     private func validatedConfig() throws -> WakeOnLanConfig {
-        let validIP = try WakeOnLanPacket.validateUnicastIP(ipInput)
+        let validIP = try WakeOnLanPacket.validateTargetIP(ipInput)
         let macBytes = try WakeOnLanPacket.parseMAC(macInput)
         let formattedMAC = WakeOnLanPacket.formatMAC(macBytes)
         let validPort = try WakeOnLanPacket.validatePort(string: portInput)

@@ -391,7 +391,7 @@ struct ContentView: View {
             case .idle:
                 return wakeOnLan.displayTargetIP
             case .sending:
-                return "UDP 单播"
+                return "UDP 广播"
             case .succeeded:
                 return wakeOnLan.displayTargetIP
             case .failed:
@@ -468,7 +468,7 @@ struct ContentView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel("唤醒电脑")
             .accessibilityValue(accessibilityValueText)
-            .accessibilityHint("通过局域网 UDP 单播发送 102 字节魔术包远程开启电脑")
+            .accessibilityHint("通过局域网 UDP 广播发送 102 字节魔术包远程开启电脑")
         }
     }
 
@@ -1178,7 +1178,7 @@ struct ContentView: View {
 
                 Section {
                     HStack {
-                        Text("目标 IP（单播）")
+                        Text("广播 / 目标 IP")
                         Spacer(minLength: 12)
                         TextField(WakeOnLanConfig.defaultIP, text: $wakeOnLan.ipInput)
                             .multilineTextAlignment(.trailing)
@@ -1186,7 +1186,7 @@ struct ContentView: View {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .font(.body.monospaced())
-                            .accessibilityLabel("唤醒目标单播 IP 地址")
+                            .accessibilityLabel("唤醒目标广播或电脑 IP 地址")
                     }
 
                     HStack {
@@ -1248,7 +1248,7 @@ struct ContentView: View {
                 } header: {
                     Text("远程唤醒（Wake-on-LAN）")
                 } footer: {
-                    Text("使用标准 102 字节 UDP 单播魔术包唤醒电脑，无需广播权限。可直接对 Siri 说「用无线触控板打开电脑」，或在「快捷指令」App 中调用「唤醒电脑」。")
+                    Text("使用标准 102 字节局域网 UDP 广播魔术包唤醒电脑，不依赖 ARP 缓存，关机很久也能唤醒（填电脑 IP 或 .255 广播地址均可）。可直接对 Siri 说「用无线触控板打开电脑」，或在「快捷指令」App 中调用「唤醒电脑」。")
                 }
 
                 Section {

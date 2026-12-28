@@ -1,9 +1,9 @@
+import Darwin
 import Foundation
-import Network
 
-/// Wake-on-LAN 单播配置（支持主界面按钮与 Siri App Intents 共享读写）
+/// Wake-on-LAN 配置（支持主界面按钮与 Siri App Intents 共享读写）
 struct WakeOnLanConfig: Equatable, Sendable {
-    static let defaultIP = "192.168.0.112"
+    static let defaultIP = "192.168.0.255"
     static let defaultMAC = "E8-9C-25-DD-55-71"
     static let defaultPort: UInt16 = 9
 
@@ -58,12 +58,34 @@ struct WakeOnLanResult: Equatable, Sendable {
     let port: UInt16
     let packetsSent: Int
     let byteCount: Int
+    let targets: [String]
+
+    init(
+        ip: String,
+        mac: String,
+        port: UInt16,
+        packetsSent: Int,
+        byteCount: Int,
+        targets: [String] = []
+    ) {
+        self.ip = ip
+        self.mac = mac
+        self.port = port
+        self.packetsSent = packetsSent
+        self.byteCount = byteCount
+        self.targets = targets.isEmpty ? [ip] : targets
+    }
+}
+
+/// Wake-on-LAN 发送目标计划（拆分广播主通道与单播补充通道，便于单测验证）
+struct WakeOnLanDispatchPlan: Equatable, Sendable {
+    let broadcastTargets: [String]
+    let unicastTarget: String?
 }
 
 /// Wake-on-LAN 校验与发送错误
 enum WakeOnLanError: LocalizedError, Equatable, Sendable {
     case invalidIP(String)
-    case broadcastNotSupported
     case invalidMAC(String)
     case invalidPort
     case localNetworkPermissionDenied
@@ -75,10 +97,8 @@ enum WakeOnLanError: LocalizedError, Equatable, Sendable {
         switch self {
         case .invalidIP(let raw):
             return raw.isEmpty
-                ? "请先在设置中填写有效的电脑局域网 IP 地址。"
-                : "IP 地址「\(raw)」格式无效，请填写 IPv4 单播地址（例如 192.168.0.112）。"
-        case .broadcastNotSupported:
-            return "当前采用 UDP 单播唤醒，不支持 255.255.255.255 广播地址，请填写电脑的具体局域网 IP。"
+                ? "请先在设置中填写有效的局域网广播地址或电脑 IP（例如 192.168.0.255）。"
+                : "IP 地址「\(raw)」格式无效，请填写 IPv4 地址（例如 192.168.0.255 或 255.255.255.255）。"
         case .invalidMAC(let raw):
             return raw.isEmpty
                 ? "请先在设置中填写电脑网卡 MAC 地址。"
@@ -103,6 +123,7 @@ enum WakeOnLanPacket {
     static let macByteLength = 6
     static let macRepeatCount = 16
     static let magicPacketLength = syncStreamLength + macByteLength * macRepeatCount // 102 bytes
+    static let limitedBroadcastIP = "255.255.255.255"
 
     /// 解析 MAC 地址，支持 `-`、`:`、空格分隔或连续 12 位十六进制字符
     static func parseMAC(_ raw: String) throws -> [UInt8] {
@@ -162,8 +183,79 @@ enum WakeOnLanPacket {
         return packet
     }
 
-    /// 校验单播 IPv4 地址（拒绝受限广播 255.255.255.255 与 0.0.0.0）
-    static func validateUnicastIP(_ rawIP: String) throws -> String {
+    /// 校验目标 IPv4 地址（支持子网定向广播、255.255.255.255 受限广播或电脑局域网单播 IP，仅拒绝 0.0.0.0）
+    static func validateTargetIP(_ rawIP: String) throws -> String {
+        let values = try parseIPv4Octets(rawIP)
+        if values == [0, 0, 0, 0] {
+            throw WakeOnLanError.invalidIP(rawIP)
+        }
+        return values.map(String.init).joined(separator: ".")
+    }
+
+    /// 根据配置 IP 与当前活跃 Wi-Fi 网卡广播地址，生成无 ARP 依赖的广播发送计划：
+    /// 1. 优先覆盖活跃 Wi-Fi 网卡子网广播（如 192.168.0.255）；
+    /// 2. 若用户填写了电脑单播 IP（如 192.168.0.112），自动推导其 /24 广播地址（192.168.0.255）并保留单播作为补充；
+    /// 3. 始终附带受限广播 255.255.255.255，彻底规避电脑长时间关机/睡眠后 ARP 缓存过期导致的 EHOSTUNREACH。
+    static func makeDispatchPlan(
+        configuredIP rawIP: String,
+        interfaceBroadcasts: [String]
+    ) throws -> WakeOnLanDispatchPlan {
+        let validIP = try validateTargetIP(rawIP)
+        let octets = try parseIPv4Octets(validIP)
+
+        var broadcasts: [String] = []
+        var seen = Set<String>()
+
+        func appendBroadcast(_ ip: String) {
+            let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "0.0.0.0", seen.insert(trimmed).inserted else { return }
+            broadcasts.append(trimmed)
+        }
+
+        // 优先使用本机 Wi-Fi 网卡的子网定向广播地址
+        for candidate in interfaceBroadcasts where candidate != limitedBroadcastIP {
+            appendBroadcast(candidate)
+        }
+
+        let isExplicitBroadcast = (validIP == limitedBroadcastIP) || (octets[3] == 255)
+        var unicastTarget: String?
+
+        if isExplicitBroadcast {
+            if validIP != limitedBroadcastIP {
+                appendBroadcast(validIP)
+            }
+        } else {
+            // 用户仍保留电脑单播 IP（如 192.168.0.112）时，自动推导对应 /24 广播地址
+            let derivedSubnetBroadcast = "\(octets[0]).\(octets[1]).\(octets[2]).255"
+            appendBroadcast(derivedSubnetBroadcast)
+            unicastTarget = validIP
+        }
+
+        // 最后补发受限广播 255.255.255.255，兼容非 /24 子网或特殊路由器
+        appendBroadcast(limitedBroadcastIP)
+
+        return WakeOnLanDispatchPlan(
+            broadcastTargets: broadcasts,
+            unicastTarget: unicastTarget
+        )
+    }
+
+    static func validatePort(_ rawPort: Int) throws -> UInt16 {
+        guard (1...Int(UInt16.max)).contains(rawPort) else {
+            throw WakeOnLanError.invalidPort
+        }
+        return UInt16(rawPort)
+    }
+
+    static func validatePort(string rawPort: String) throws -> UInt16 {
+        let trimmed = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(trimmed) else {
+            throw WakeOnLanError.invalidPort
+        }
+        return try validatePort(value)
+    }
+
+    private static func parseIPv4Octets(_ rawIP: String) throws -> [UInt8] {
         let trimmed = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw WakeOnLanError.invalidIP(rawIP)
@@ -189,265 +281,342 @@ enum WakeOnLanPacket {
             }
             values.append(number)
         }
-
-        if values == [255, 255, 255, 255] {
-            throw WakeOnLanError.broadcastNotSupported
-        }
-        if values == [0, 0, 0, 0] {
-            throw WakeOnLanError.invalidIP(rawIP)
-        }
-
-        return values.map(String.init).joined(separator: ".")
-    }
-
-    static func validatePort(_ rawPort: Int) throws -> UInt16 {
-        guard (1...Int(UInt16.max)).contains(rawPort) else {
-            throw WakeOnLanError.invalidPort
-        }
-        return UInt16(rawPort)
-    }
-
-    static func validatePort(string rawPort: String) throws -> UInt16 {
-        let trimmed = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Int(trimmed) else {
-            throw WakeOnLanError.invalidPort
-        }
-        return try validatePort(value)
+        return values
     }
 }
 
-/// 标准 UDP 单播 Wake-on-LAN 发送器（使用 Network.framework，不申请 multicast/broadcast 特殊权限）
-enum WakeOnLanSender {
-    private static let sendQueue = DispatchQueue(
-        label: "com.wifitouchmouse.wol.sender",
-        qos: .userInitiated
-    )
+/// 本地活跃局域网接口快照（用于绑定物理 Wi-Fi 接口发广播，避免被蜂窝网或 VPN 隧道劫持）
+private struct LocalLanInterface: Sendable {
+    let name: String
+    let index: UInt32
+    let broadcastIP: String
+}
 
+/// 标准局域网 UDP 广播 Wake-on-LAN 发送器（BSD Socket + SO_BROADCAST，无需 ARP 且无需特殊 Multicast 权限）
+enum WakeOnLanSender {
     static func sendMagicPacket(
         config: WakeOnLanConfig? = nil,
-        repeatCount: Int = 3,
-        timeoutSeconds: TimeInterval = 5.0
+        repeatCount: Int = 3
     ) async throws -> WakeOnLanResult {
         let effectiveConfig = config ?? WakeOnLanConfig.load()
-        let validIP = try WakeOnLanPacket.validateUnicastIP(effectiveConfig.ip)
+        let validIP = try WakeOnLanPacket.validateTargetIP(effectiveConfig.ip)
         let macBytes = try WakeOnLanPacket.parseMAC(effectiveConfig.mac)
         let formattedMAC = WakeOnLanPacket.formatMAC(macBytes)
         let validPort = try WakeOnLanPacket.validatePort(Int(effectiveConfig.port))
         let packet = try WakeOnLanPacket.buildMagicPacket(mac: formattedMAC)
+        let targetRounds = max(1, min(repeatCount, 5))
 
-        guard let nwPort = NWEndpoint.Port(rawValue: validPort),
-              let ipv4Address = IPv4Address(validIP) else {
-            throw WakeOnLanError.invalidIP(validIP)
-        }
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.performBroadcastSend(
+                configuredIP: validIP,
+                formattedMAC: formattedMAC,
+                port: validPort,
+                packet: packet,
+                rounds: targetRounds
+            )
+        }.value
+    }
 
-        let targetCount = max(1, min(repeatCount, 5))
-        let parameters = NWParameters.udp
-        parameters.allowLocalEndpointReuse = true
-
-        let connection = NWConnection(
-            host: .ipv4(ipv4Address),
-            port: nwPort,
-            using: parameters
+    private static func performBroadcastSend(
+        configuredIP: String,
+        formattedMAC: String,
+        port: UInt16,
+        packet: Data,
+        rounds: Int
+    ) throws -> WakeOnLanResult {
+        let interfaces = activeLanInterfaces()
+        let plan = try WakeOnLanPacket.makeDispatchPlan(
+            configuredIP: configuredIP,
+            interfaceBroadcasts: interfaces.map(\.broadcastIP)
         )
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let session = UnicastSendSession(
-                connection: connection,
-                packet: packet,
-                ip: validIP,
-                mac: formattedMAC,
-                port: validPort,
-                repeatCount: targetCount,
-                timeoutSeconds: timeoutSeconds,
-                queue: sendQueue,
-                continuation: continuation
-            )
-            session.start()
-        }
-    }
-}
+        let payload = [UInt8](packet)
+        var totalPacketsSent = 0
+        var succeededTargets: [String] = []
+        var seenSucceeded = Set<String>()
+        var broadcastErrors: [Int32] = []
 
-/// 串行队列内管理单次 UDP 单播会话状态机，确保 CheckedContinuation 严格只恢复一次
-private final class UnicastSendSession: @unchecked Sendable {
-    private let connection: NWConnection
-    private let packet: Data
-    private let ip: String
-    private let mac: String
-    private let port: UInt16
-    private let repeatCount: Int
-    private let timeoutSeconds: TimeInterval
-    private let queue: DispatchQueue
-
-    private var continuation: CheckedContinuation<WakeOnLanResult, Error>?
-    private var timeoutWorkItem: DispatchWorkItem?
-    private var selfRetain: UnicastSendSession?
-    private var isSending = false
-    private var lastWaitingError: NWError?
-
-    init(
-        connection: NWConnection,
-        packet: Data,
-        ip: String,
-        mac: String,
-        port: UInt16,
-        repeatCount: Int,
-        timeoutSeconds: TimeInterval,
-        queue: DispatchQueue,
-        continuation: CheckedContinuation<WakeOnLanResult, Error>
-    ) {
-        self.connection = connection
-        self.packet = packet
-        self.ip = ip
-        self.mac = mac
-        self.port = port
-        self.repeatCount = repeatCount
-        self.timeoutSeconds = timeoutSeconds
-        self.queue = queue
-        self.continuation = continuation
-    }
-
-    func start() {
-        selfRetain = self
-
-        let timeoutItem = DispatchWorkItem { [weak self] in
-            self?.handleTimeout()
-        }
-        timeoutWorkItem = timeoutItem
-        queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
-
-        connection.pathUpdateHandler = { [weak self] path in
-            self?.handlePathUpdate(path)
-        }
-
-        connection.stateUpdateHandler = { [weak self] state in
-            self?.handleStateChange(state)
-        }
-
-        connection.start(queue: queue)
-    }
-
-    private func handlePathUpdate(_ path: NWPath) {
-        guard continuation != nil else { return }
-        if path.status == .unsatisfied {
-            #if os(iOS)
-            if path.unsatisfiedReason == .localNetworkDenied {
-                finish(with: .failure(WakeOnLanError.localNetworkPermissionDenied))
+        func recordSuccess(targetIP: String) {
+            totalPacketsSent += 1
+            if seenSucceeded.insert(targetIP).inserted {
+                succeededTargets.append(targetIP)
             }
-            #endif
         }
-    }
 
-    private func handleStateChange(_ state: NWConnection.State) {
-        guard continuation != nil else { return }
-        switch state {
-        case .ready:
-            guard !isSending else { return }
-            isSending = true
-            sendNext(remaining: repeatCount, sentSoFar: 0)
-        case .waiting(let error):
-            lastWaitingError = error
-            #if os(iOS)
-            if connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
-                finish(with: .failure(WakeOnLanError.localNetworkPermissionDenied))
+        // 为每个活跃局域网接口（优先 Wi-Fi en0）建立显式绑定接口的广播 Socket，避免 VPN/蜂窝干扰
+        var boundSockets: [(fd: Int32, interface: LocalLanInterface)] = []
+        for iface in interfaces {
+            if let fd = makeBroadcastSocket(boundInterfaceIndex: iface.index) {
+                boundSockets.append((fd, iface))
             }
-            #endif
-        case .failed(let error):
-            finish(with: .failure(mapNetworkError(error)))
-        case .cancelled:
-            finish(with: .failure(WakeOnLanError.sendFailed("连接已取消")))
-        default:
-            break
         }
-    }
+        let fallbackSocket = makeBroadcastSocket(boundInterfaceIndex: nil)
 
-    private func sendNext(remaining: Int, sentSoFar: Int) {
-        guard continuation != nil else { return }
-        guard remaining > 0 else {
-            let result = WakeOnLanResult(
-                ip: ip,
-                mac: mac,
-                port: port,
-                packetsSent: sentSoFar,
-                byteCount: packet.count
-            )
-            finish(with: .success(result))
-            return
-        }
-
-        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
-            guard let self, self.continuation != nil else { return }
-            if let error {
-                self.finish(with: .failure(self.mapNetworkError(error)))
-                return
+        defer {
+            for entry in boundSockets {
+                close(entry.fd)
             }
+            if let fallbackSocket {
+                close(fallbackSocket)
+            }
+        }
 
-            let nextSent = sentSoFar + 1
-            let nextRemaining = remaining - 1
-            if nextRemaining > 0 {
-                self.queue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                    self?.sendNext(remaining: nextRemaining, sentSoFar: nextSent)
+        guard !boundSockets.isEmpty || fallbackSocket != nil else {
+            throw WakeOnLanError.sendFailed("无法创建本地 UDP 套接字")
+        }
+
+        for round in 0..<rounds {
+            // 1. 优先经由绑定的物理局域网接口发送广播魔术包（目标 MAC 为 FF:FF:FF:FF:FF:FF，零 ARP 依赖）
+            if !boundSockets.isEmpty {
+                for entry in boundSockets {
+                    var perInterfaceTargets: [String] = [entry.interface.broadcastIP]
+                    for target in plan.broadcastTargets where !perInterfaceTargets.contains(target) {
+                        perInterfaceTargets.append(target)
+                    }
+
+                    for targetIP in perInterfaceTargets {
+                        switch sendUDP(fd: entry.fd, payload: payload, ip: targetIP, port: port) {
+                        case .success:
+                            recordSuccess(targetIP: targetIP)
+                        case .failure(let errCode):
+                            broadcastErrors.append(errCode)
+                        }
+                    }
+
+                    if let unicastIP = plan.unicastTarget {
+                        if case .success = sendUDP(fd: entry.fd, payload: payload, ip: unicastIP, port: port) {
+                            recordSuccess(targetIP: unicastIP)
+                        }
+                    }
                 }
-            } else {
-                self.sendNext(remaining: 0, sentSoFar: nextSent)
+            } else if let fd = fallbackSocket {
+                // 未枚举到具体物理接口时，回退使用默认路由广播 Socket
+                for targetIP in plan.broadcastTargets {
+                    switch sendUDP(fd: fd, payload: payload, ip: targetIP, port: port) {
+                    case .success:
+                        recordSuccess(targetIP: targetIP)
+                    case .failure(let errCode):
+                        broadcastErrors.append(errCode)
+                    }
+                }
+
+                if let unicastIP = plan.unicastTarget {
+                    if case .success = sendUDP(fd: fd, payload: payload, ip: unicastIP, port: port) {
+                        recordSuccess(targetIP: unicastIP)
+                    }
+                }
             }
-        })
+
+            if round + 1 < rounds {
+                usleep(60_000) // 60ms 间隔连发，抵御 Wi-Fi 偶发丢包
+            }
+        }
+
+        if totalPacketsSent > 0 {
+            let primaryDisplayTarget = succeededTargets.first(where: { $0 != WakeOnLanPacket.limitedBroadcastIP })
+                ?? succeededTargets.first
+                ?? plan.broadcastTargets.first
+                ?? configuredIP
+
+            return WakeOnLanResult(
+                ip: primaryDisplayTarget,
+                mac: formattedMAC,
+                port: port,
+                packetsSent: totalPacketsSent,
+                byteCount: packet.count,
+                targets: succeededTargets
+            )
+        }
+
+        throw mapSendFailure(
+            broadcastErrors: broadcastErrors,
+            hasActiveLanInterface: !interfaces.isEmpty
+        )
     }
 
-    private func handleTimeout() {
-        guard continuation != nil else { return }
-        if let lastWaitingError {
-            finish(with: .failure(mapNetworkError(lastWaitingError)))
-        } else {
-            finish(with: .failure(WakeOnLanError.timedOut))
+    private static func makeBroadcastSocket(boundInterfaceIndex: UInt32?) -> Int32? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+
+        var broadcastEnable: Int32 = 1
+        _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_BROADCAST,
+            &broadcastEnable,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+
+        var reuseEnable: Int32 = 1
+        _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &reuseEnable,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+
+        if let boundInterfaceIndex, boundInterfaceIndex > 0 {
+            var ifIndex = boundInterfaceIndex
+            _ = setsockopt(
+                fd,
+                IPPROTO_IP,
+                IP_BOUND_IF,
+                &ifIndex,
+                socklen_t(MemoryLayout<UInt32>.size)
+            )
         }
+
+        return fd
     }
 
-    private func isLocalNetworkDenied(_ error: NWError) -> Bool {
-        #if os(iOS)
-        if connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
-            return true
-        }
-        #endif
-        if case .posix(let code) = error, code == .EPERM {
-            return true
-        }
-        return false
+    private enum SendOutcome {
+        case success
+        case failure(Int32)
     }
 
-    private func mapNetworkError(_ error: NWError) -> WakeOnLanError {
-        if isLocalNetworkDenied(error) {
+    private static func sendUDP(fd: Int32, payload: [UInt8], ip: String, port: UInt16) -> SendOutcome {
+        var destAddr = sockaddr_in()
+        destAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        destAddr.sin_family = sa_family_t(AF_INET)
+        destAddr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, ip, &destAddr.sin_addr) == 1 else {
+            return .failure(EINVAL)
+        }
+
+        let sentBytes = payload.withUnsafeBytes { rawBuf in
+            withUnsafePointer(to: &destAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    sendto(
+                        fd,
+                        rawBuf.baseAddress,
+                        payload.count,
+                        0,
+                        sockPtr,
+                        socklen_t(MemoryLayout<sockaddr_in>.size)
+                    )
+                }
+            }
+        }
+
+        if sentBytes == payload.count {
+            return .success
+        }
+        return .failure(errno)
+    }
+
+    private static func mapSendFailure(
+        broadcastErrors: [Int32],
+        hasActiveLanInterface: Bool
+    ) -> WakeOnLanError {
+        if !hasActiveLanInterface {
+            return .networkUnreachable("当前未连接局域网 Wi-Fi")
+        }
+
+        if broadcastErrors.contains(EPERM) || broadcastErrors.contains(EACCES) {
             return .localNetworkPermissionDenied
         }
-        switch error {
-        case .posix(let code):
-            switch code {
-            case .ENETUNREACH, .ENETDOWN:
-                return .networkUnreachable("当前未连接局域网 Wi-Fi")
-            case .EHOSTUNREACH, .EHOSTDOWN:
-                return .networkUnreachable("目标主机路由不可达")
-            default:
-                return .sendFailed(error.localizedDescription)
+
+        if broadcastErrors.contains(ENETUNREACH) || broadcastErrors.contains(ENETDOWN) {
+            return .networkUnreachable("当前未连接局域网 Wi-Fi")
+        }
+
+        if broadcastErrors.contains(EHOSTUNREACH) || broadcastErrors.contains(EHOSTDOWN) {
+            // 已连接局域网 Wi-Fi，但广播包仍被系统内核拒绝，通常是 iOS 本地网络权限未开启
+            return .localNetworkPermissionDenied
+        }
+
+        if let code = broadcastErrors.first, let cStr = strerror(code) {
+            return .sendFailed("\(String(cString: cStr)) (\(code))")
+        }
+
+        return .networkUnreachable("未能向局域网发出广播唤醒包")
+    }
+
+    /// 枚举当前活跃的物理局域网 IPv4 接口及其子网广播地址（优先 Wi-Fi en0，排除蜂窝/VPN 隧道）
+    private static func activeLanInterfaces() -> [LocalLanInterface] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return []
+        }
+        defer { freeifaddrs(firstAddr) }
+
+        var results: [LocalLanInterface] = []
+        var seenKeys = Set<String>()
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+
+        while let current = ptr {
+            let interface = current.pointee
+            let flags = Int32(interface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            let isPointToPoint = (flags & IFF_POINTOPOINT) != 0
+
+            if isUp && !isLoopback && !isPointToPoint,
+               let namePtr = interface.ifa_name,
+               let addr = interface.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: namePtr)
+                let ignoredPrefixes = ["lo", "pdp_ip", "utun", "ipsec", "awdl", "llw", "anpi"]
+                if !ignoredPrefixes.contains(where: { name.hasPrefix($0) }) {
+                    let ifIndex = if_nametoindex(name)
+                    if ifIndex > 0, let broadcastIP = extractBroadcastIP(for: interface, addr: addr) {
+                        let key = "\(name)|\(broadcastIP)"
+                        if seenKeys.insert(key).inserted {
+                            results.append(
+                                LocalLanInterface(
+                                    name: name,
+                                    index: ifIndex,
+                                    broadcastIP: broadcastIP
+                                )
+                            )
+                        }
+                    }
+                }
             }
-        default:
-            return .sendFailed(error.localizedDescription)
+
+            ptr = interface.ifa_next
+        }
+
+        // 将 en0（iPhone Wi-Fi 主网卡）排在最前面
+        return results.sorted { lhs, rhs in
+            if lhs.name == "en0" && rhs.name != "en0" { return true }
+            if rhs.name == "en0" && lhs.name != "en0" { return false }
+            return lhs.name < rhs.name
         }
     }
 
-    private func finish(with result: Result<WakeOnLanResult, Error>) {
-        guard let continuation else { return }
-        self.continuation = nil
-        timeoutWorkItem?.cancel()
-        timeoutWorkItem = nil
-        connection.stateUpdateHandler = nil
-        connection.pathUpdateHandler = nil
-        connection.cancel()
-        selfRetain = nil
-
-        switch result {
-        case .success(let value):
-            continuation.resume(returning: value)
-        case .failure(let error):
-            continuation.resume(throwing: error)
+    private static func extractBroadcastIP(
+        for interface: ifaddrs,
+        addr: UnsafeMutablePointer<sockaddr>
+    ) -> String? {
+        if let mask = interface.ifa_netmask, mask.pointee.sa_family == UInt8(AF_INET) {
+            let ipVal = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let maskVal = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            var calcAddr = in_addr(s_addr: ipVal | ~maskVal)
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &calcAddr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let ip = String(cString: buf)
+                if !ip.isEmpty && ip != "0.0.0.0" {
+                    return ip
+                }
+            }
         }
+
+        let flags = Int32(interface.ifa_flags)
+        if (flags & IFF_BROADCAST) != 0,
+           let broad = interface.ifa_dstaddr,
+           broad.pointee.sa_family == UInt8(AF_INET) {
+            var broadIn = broad.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &broadIn, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let ip = String(cString: buf)
+                if !ip.isEmpty && ip != "0.0.0.0" {
+                    return ip
+                }
+            }
+        }
+
+        return nil
     }
 }

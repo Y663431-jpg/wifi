@@ -1,8 +1,8 @@
 import Foundation
 
-// 1. 验证默认配置与要求一致
+// 1. 验证默认配置与要求一致（默认使用子网定向广播地址，不依赖 ARP 缓存）
 let defaultConfig = WakeOnLanConfig.default
-precondition(defaultConfig.ip == "192.168.0.112")
+precondition(defaultConfig.ip == "192.168.0.255")
 precondition(defaultConfig.mac == "E8-9C-25-DD-55-71")
 precondition(defaultConfig.port == 9)
 
@@ -36,29 +36,51 @@ for invalidMAC in ["", "E8-9C-25-DD-55", "E8-9C-25-DD-55-GG", "E8-9C-25-DD-55-71
     precondition(threw, "Expected invalid MAC to throw: \(invalidMAC)")
 }
 
-// 4. 验证单播 IPv4 校验与广播地址拦截
-let validatedIP = try WakeOnLanPacket.validateUnicastIP(" 192.168.0.112 ")
-precondition(validatedIP == "192.168.0.112")
-
-var broadcastRejected = false
-do {
-    _ = try WakeOnLanPacket.validateUnicastIP("255.255.255.255")
-} catch WakeOnLanError.broadcastNotSupported {
-    broadcastRejected = true
-}
-precondition(broadcastRejected, "255.255.255.255 must be rejected in unicast mode")
+// 4. 验证目标 IPv4 校验（允许子网广播、受限广播 255.255.255.255 及单播地址）
+precondition(try WakeOnLanPacket.validateTargetIP(" 192.168.0.112 ") == "192.168.0.112")
+precondition(try WakeOnLanPacket.validateTargetIP("192.168.0.255") == "192.168.0.255")
+precondition(try WakeOnLanPacket.validateTargetIP("255.255.255.255") == "255.255.255.255")
 
 for invalidIP in ["", "0.0.0.0", "192.168.0.256", "192.168.0", "192.168.01.112", "example.com"] {
     var threw = false
     do {
-        _ = try WakeOnLanPacket.validateUnicastIP(invalidIP)
+        _ = try WakeOnLanPacket.validateTargetIP(invalidIP)
     } catch {
         threw = true
     }
     precondition(threw, "Expected invalid IP to throw: \(invalidIP)")
 }
 
-// 5. 验证端口范围
+// 5. 验证广播发送计划：旧单播 IP 自动推导 /24 子网广播并附带受限广播，零 ARP 依赖
+let planFromLegacyUnicast = try WakeOnLanPacket.makeDispatchPlan(
+    configuredIP: "192.168.0.112",
+    interfaceBroadcasts: ["192.168.0.255"]
+)
+precondition(planFromLegacyUnicast.broadcastTargets == ["192.168.0.255", "255.255.255.255"])
+precondition(planFromLegacyUnicast.unicastTarget == "192.168.0.112")
+
+let planFromUnicastWithoutInterface = try WakeOnLanPacket.makeDispatchPlan(
+    configuredIP: "192.168.31.88",
+    interfaceBroadcasts: []
+)
+precondition(planFromUnicastWithoutInterface.broadcastTargets == ["192.168.31.255", "255.255.255.255"])
+precondition(planFromUnicastWithoutInterface.unicastTarget == "192.168.31.88")
+
+let planFromSubnetBroadcast = try WakeOnLanPacket.makeDispatchPlan(
+    configuredIP: "192.168.0.255",
+    interfaceBroadcasts: ["192.168.0.255"]
+)
+precondition(planFromSubnetBroadcast.broadcastTargets == ["192.168.0.255", "255.255.255.255"])
+precondition(planFromSubnetBroadcast.unicastTarget == nil)
+
+let planFromLimitedBroadcast = try WakeOnLanPacket.makeDispatchPlan(
+    configuredIP: "255.255.255.255",
+    interfaceBroadcasts: ["192.168.0.255"]
+)
+precondition(planFromLimitedBroadcast.broadcastTargets == ["192.168.0.255", "255.255.255.255"])
+precondition(planFromLimitedBroadcast.unicastTarget == nil)
+
+// 6. 验证端口范围
 let validatedPort9 = try WakeOnLanPacket.validatePort(string: "9")
 let validatedPortMax = try WakeOnLanPacket.validatePort(string: "65535")
 precondition(validatedPort9 == 9)
@@ -73,16 +95,16 @@ for invalidPort in ["", "0", "-1", "65536", "abc"] {
     precondition(threw, "Expected invalid port to throw: \(invalidPort)")
 }
 
-// 6. 验证 UserDefaults 读写与恢复默认
+// 7. 验证 UserDefaults 读写与恢复默认
 let suiteName = "com.wifitouchmouse.tests.wol.\(UUID().uuidString)"
 let defaults = UserDefaults(suiteName: suiteName)!
 defer { defaults.removePersistentDomain(forName: suiteName) }
 
 precondition(WakeOnLanConfig.load(from: defaults) == WakeOnLanConfig.default)
-let custom = WakeOnLanConfig(ip: "192.168.1.50", mac: "AA-BB-CC-DD-EE-FF", port: 7)
+let custom = WakeOnLanConfig(ip: "192.168.1.255", mac: "AA-BB-CC-DD-EE-FF", port: 7)
 custom.save(to: defaults)
 precondition(WakeOnLanConfig.load(from: defaults) == custom)
 WakeOnLanConfig.resetToDefault(in: defaults)
 precondition(WakeOnLanConfig.load(from: defaults) == WakeOnLanConfig.default)
 
-print("All Wake-on-LAN packet, validation, and config checks passed")
+print("All Wake-on-LAN broadcast packet, dispatch plan, validation, and config checks passed")
