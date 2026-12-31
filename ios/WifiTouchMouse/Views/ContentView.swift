@@ -66,7 +66,7 @@ struct ContentView: View {
     }
 
     private var shouldShowWakeBanner: Bool {
-        !activeIsConnected
+        wakeOnLan.shouldShowWakeButton(isAppConnected: activeIsConnected)
     }
 
     private var wakeBannerTransition: AnyTransition {
@@ -224,6 +224,7 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             HapticManager.shared.prepareAll()
             activateCurrentTransport()
+            syncPowerMonitor(isForeground: true)
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -232,6 +233,7 @@ struct ContentView: View {
                 HapticManager.shared.prepareAll()
                 wakeOnLan.reloadFromDefaults()
                 activateCurrentTransport()
+                syncPowerMonitor(isForeground: true)
                 if transportMode == .wifi {
                     client.refreshMagnifierStatus()
                 } else {
@@ -242,6 +244,7 @@ struct ContentView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
                 touchGlowNormalized = nil
                 discovery.stopScan()
+                wakeOnLan.stopPowerMonitoring()
                 client.handleSceneBackgroundOrInactive()
                 bleClient.handleSceneBackgroundOrInactive()
             @unknown default:
@@ -271,6 +274,10 @@ struct ContentView: View {
                     HapticManager.shared.notifyDisconnected()
                 }
             }
+            syncPowerMonitor(isForeground: scenePhase == .active)
+        }
+        .onChange(of: discovery.hosts) { _, _ in
+            syncPowerMonitor(isForeground: scenePhase == .active)
         }
         .onChange(of: wakeOnLan.phase) { _, newPhase in
             if case .failed = newPhase, !reduceMotion {
@@ -332,23 +339,13 @@ struct ContentView: View {
                 .shadow(color: statusIndicatorColor.opacity(isDark ? 0.65 : 0.35), radius: 4)
                 .accessibilityHidden(true)
 
-            if case let .connected(host, displayName) = activeConnectionState {
-                let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = label.isEmpty || (transportMode == .wifi && label == host)
-                    || IPv4Address(label) != nil || IPv6Address(label) != nil
-                    ? "我的电脑" : label
-
-                ViewThatFits(in: .horizontal) {
-                    connectionIdentity(name: name)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        connectionIdentity(name: name)
-                            .frame(height: 44)
-                    }
-                    .defaultScrollAnchor(.leading)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("已连接 \(name)")
+            if activeIsConnected {
+                Text("已连接")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("已连接")
             } else {
                 Text(connectionSummary)
                     .font(.system(size: 12.5, weight: .semibold))
@@ -424,13 +421,13 @@ struct ContentView: View {
         let subtitleText: String = {
             switch wakeOnLan.phase {
             case .idle:
-                return wakeOnLan.displayTargetIP
+                return "一键开机"
             case .sending:
-                return "UDP 广播"
+                return "正在发送"
             case .succeeded:
-                return wakeOnLan.displayTargetIP
+                return "等待启动"
             case .failed:
-                return "请检查 Wi-Fi 与权限"
+                return "请检查 Wi-Fi"
             }
         }()
 
@@ -448,7 +445,7 @@ struct ContentView: View {
         let accessibilityValueText: String = {
             switch wakeOnLan.phase {
             case .idle:
-                return "准备就绪，目标地址 \(wakeOnLan.displayTargetIP)"
+                return "准备就绪，点此一键唤醒电脑"
             case .sending:
                 return "正在发送唤醒信号"
             case .succeeded(let message):
@@ -488,7 +485,7 @@ struct ContentView: View {
                     Spacer(minLength: 6)
 
                     Text(subtitleText)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .contentTransition(.interpolate)
@@ -522,18 +519,20 @@ struct ContentView: View {
     }
 
     private var connectionSummary: String {
-        if transportMode == .wifi, case .connecting = activeConnectionState {
+        if case .connecting = activeConnectionState {
             return "正在连接…"
         }
         return activeConnectionState.statusLabel
     }
 
-    private func connectionIdentity(name: String) -> some View {
-        Text(name)
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+    private func syncPowerMonitor(isForeground: Bool) {
+        wakeOnLan.updatePowerMonitorContext(
+            isForeground: isForeground,
+            isAppConnected: activeIsConnected,
+            connectedIP: client.connectedHostIP,
+            lastSavedIP: client.lastSavedIP,
+            discoveredIP: discovery.hosts.first?.ip
+        )
     }
 
     private func connectionAction(

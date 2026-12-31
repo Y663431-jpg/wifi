@@ -29,8 +29,8 @@ targets:
       base:
         PRODUCT_NAME: WifiTouchMouse
         PRODUCT_BUNDLE_IDENTIFIER: com.wifitouchmouse.app
-        MARKETING_VERSION: "1.13.2"
-        CURRENT_PROJECT_VERSION: "21"
+        MARKETING_VERSION: "1.13.3"
+        CURRENT_PROJECT_VERSION: "22"
         INFOPLIST_FILE: WifiTouchMouse/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"

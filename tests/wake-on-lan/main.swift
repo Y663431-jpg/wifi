@@ -98,7 +98,39 @@ for invalidPort in ["", "0", "-1", "65536", "abc"] {
     precondition(threw, "Expected invalid port to throw: \(invalidPort)")
 }
 
-// 7. 验证 UserDefaults 读写与恢复默认
+// 7. 验证单播探活 IP 解析（绝不把 .255 广播地址拿去做主机开机检测）
+precondition(WakeOnLanPacket.isUnicastHostIP("192.168.0.112"))
+precondition(!WakeOnLanPacket.isUnicastHostIP("192.168.0.255"))
+precondition(!WakeOnLanPacket.isUnicastHostIP("255.255.255.255"))
+precondition(!WakeOnLanPacket.isUnicastHostIP("192.168.0.0"))
+precondition(!WakeOnLanPacket.isUnicastHostIP("0.0.0.0"))
+
+precondition(
+    WakeOnLanPacket.resolveProbeHostIP(
+        connectedIP: "",
+        configuredIP: "192.168.0.255",
+        lastSavedIP: "192.168.0.112",
+        discoveredIP: nil
+    ) == "192.168.0.112"
+)
+precondition(
+    WakeOnLanPacket.resolveProbeHostIP(
+        connectedIP: "192.168.0.120",
+        configuredIP: "192.168.0.255",
+        lastSavedIP: "192.168.0.112",
+        discoveredIP: nil
+    ) == "192.168.0.120"
+)
+precondition(
+    WakeOnLanPacket.resolveProbeHostIP(
+        connectedIP: "",
+        configuredIP: "192.168.0.255",
+        lastSavedIP: "",
+        discoveredIP: nil
+    ) == WakeOnLanConfig.defaultHostIP
+)
+
+// 8. 验证 UserDefaults 读写与恢复默认
 let suiteName = "com.wifitouchmouse.tests.wol.\(UUID().uuidString)"
 let defaults = UserDefaults(suiteName: suiteName)!
 defer { defaults.removePersistentDomain(forName: suiteName) }

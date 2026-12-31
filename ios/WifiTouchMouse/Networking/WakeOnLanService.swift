@@ -4,6 +4,7 @@ import Foundation
 /// Wake-on-LAN 配置（支持主界面按钮与 Siri App Intents 共享读写）
 struct WakeOnLanConfig: Equatable, Sendable {
     static let defaultIP = "192.168.0.255"
+    static let defaultHostIP = "192.168.0.112"
     static let defaultMAC = "E8-9C-25-DD-55-71"
     static let defaultPort: UInt16 = 9
 
@@ -192,6 +193,42 @@ enum WakeOnLanPacket {
         return values.map(String.init).joined(separator: ".")
     }
 
+    /// 判断一个 IPv4 字符串是否为具体单播主机地址（排除 0.0.0.0、255.255.255.255 与常见的 .255 / .0 网段地址）
+    static func isUnicastHostIP(_ rawIP: String) -> Bool {
+        guard let values = try? parseIPv4Octets(rawIP) else { return false }
+        if values == [0, 0, 0, 0] || values == [255, 255, 255, 255] {
+            return false
+        }
+        if values[3] == 0 || values[3] == 255 {
+            return false
+        }
+        return true
+    }
+
+    /// 按优先级挑选用于开机在线探测的电脑单播 IP（绝不把 .255 广播地址拿去做主机探活）
+    static func resolveProbeHostIP(
+        connectedIP: String,
+        configuredIP: String,
+        lastSavedIP: String,
+        discoveredIP: String? = nil,
+        fallbackIP: String = WakeOnLanConfig.defaultHostIP
+    ) -> String? {
+        let candidates: [String] = [
+            connectedIP,
+            configuredIP,
+            lastSavedIP,
+            discoveredIP ?? "",
+            fallbackIP
+        ]
+        for candidate in candidates {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isUnicastHostIP(trimmed), let normalized = try? validateTargetIP(trimmed) {
+                return normalized
+            }
+        }
+        return nil
+    }
+
     /// 根据配置 IP 与当前活跃 Wi-Fi 网卡广播地址，生成无 ARP 依赖的广播发送计划：
     /// 1. 优先覆盖活跃 Wi-Fi 网卡子网广播（如 192.168.0.255）；
     /// 2. 若用户填写了电脑单播 IP（如 192.168.0.112），自动推导其 /24 广播地址（192.168.0.255）并保留单播作为补充；
@@ -286,7 +323,7 @@ enum WakeOnLanPacket {
 }
 
 /// 本地活跃局域网接口快照（用于绑定物理 Wi-Fi 接口发广播，避免被蜂窝网或 VPN 隧道劫持）
-private struct LocalLanInterface: Sendable {
+fileprivate struct LocalLanInterface: Sendable {
     let name: String
     let index: UInt32
     let broadcastIP: String
@@ -534,7 +571,7 @@ enum WakeOnLanSender {
     }
 
     /// 枚举当前活跃的物理局域网 IPv4 接口及其子网广播地址（优先 Wi-Fi en0，排除蜂窝/VPN 隧道）
-    private static func activeLanInterfaces() -> [LocalLanInterface] {
+    fileprivate static func activeLanInterfaces() -> [LocalLanInterface] {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
             return []
@@ -618,5 +655,293 @@ enum WakeOnLanSender {
         }
 
         return nil
+    }
+}
+
+/// 局域网主机开机在线探测器：
+/// 无需等待无线触控板服务端连接，通过并发非阻塞 TCP 系统端口探活（含 Windows Public 防火墙默认放行的 7680 / 2869，
+/// 以及 50001 / 445 / 135 / 5357 / 3389，收到握手成功或 TCP RST 即确认系统网络栈已启动）+ 非特权 ICMPv4 Echo，
+/// 在毫秒级判断电脑是否已开机启动。
+enum HostPowerProbe {
+    static let defaultProbePorts: [UInt16] = [7680, 2869, 50001, 445, 135, 5357, 3389]
+
+    static func isHostAwake(
+        ip rawIP: String,
+        ports: [UInt16] = defaultProbePorts,
+        timeoutMilliseconds: Int32 = 900
+    ) async -> Bool {
+        guard WakeOnLanPacket.isUnicastHostIP(rawIP),
+              let validIP = try? WakeOnLanPacket.validateTargetIP(rawIP) else {
+            return false
+        }
+        let clampedTimeout = max(250, min(timeoutMilliseconds, 3000))
+        return await Task.detached(priority: .utility) {
+            Self.probeSynchronously(ip: validIP, ports: ports, timeoutMs: clampedTimeout)
+        }.value
+    }
+
+    private static func probeSynchronously(
+        ip: String,
+        ports: [UInt16],
+        timeoutMs: Int32
+    ) -> Bool {
+        var targetInAddr = in_addr()
+        guard inet_pton(AF_INET, ip, &targetInAddr) == 1 else {
+            return false
+        }
+
+        let boundInterfaceIndex = WakeOnLanSender.activeLanInterfaces().first?.index
+
+        var tcpSockets: [Int32] = []
+        var icmpSocket: Int32 = -1
+        var pollFds: [pollfd] = []
+        var isIcmpEntry: [Bool] = []
+
+        defer {
+            for fd in tcpSockets {
+                close(fd)
+            }
+            if icmpSocket >= 0 {
+                close(icmpSocket)
+            }
+        }
+
+        // 1. 发起并发非阻塞 TCP 探针
+        for port in ports {
+            let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { continue }
+
+            setNonBlocking(fd)
+            bindToInterfaceIfAvailable(fd, index: boundInterfaceIndex)
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = targetInAddr
+
+            let result = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+
+            if result == 0 {
+                close(fd)
+                return true
+            }
+
+            let err = errno
+            if err == ECONNREFUSED {
+                // 对端内核明确回复 TCP RST，说明电脑操作系统网络栈已启动
+                close(fd)
+                return true
+            }
+
+            if err == EINPROGRESS {
+                tcpSockets.append(fd)
+                pollFds.append(pollfd(fd: fd, events: Int16(POLLOUT), revents: 0))
+                isIcmpEntry.append(false)
+            } else {
+                close(fd)
+            }
+        }
+
+        // 2. 附加非特权 ICMPv4 Echo Request（Darwin SOCK_DGRAM + IPPROTO_ICMP，兼容放行 Ping 的主机）
+        let icmpIdentifier = UInt16.random(in: 1...UInt16.max)
+        let icmpSequence: UInt16 = 1
+        if let fd = startNonBlockingICMPProbe(
+            targetAddr: targetInAddr,
+            identifier: icmpIdentifier,
+            sequence: icmpSequence,
+            boundInterfaceIndex: boundInterfaceIndex
+        ) {
+            icmpSocket = fd
+            pollFds.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
+            isIcmpEntry.append(true)
+        }
+
+        guard !pollFds.isEmpty else {
+            return false
+        }
+
+        // 3. 在超时窗口内统一 poll，任意探针确认在线立即返回 true
+        let deadline = Date().timeIntervalSinceReferenceDate + Double(timeoutMs) / 1000.0
+        var activeCount = pollFds.count
+
+        while activeCount > 0 {
+            let remainingSec = deadline - Date().timeIntervalSinceReferenceDate
+            if remainingSec <= 0 {
+                break
+            }
+            let waitMs = max(1, Int32(remainingSec * 1000.0))
+
+            let ready = pollFds.withUnsafeMutableBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return 0 }
+                return poll(base, nfds_t(buf.count), waitMs)
+            }
+
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 {
+                break
+            }
+
+            for index in pollFds.indices {
+                let fd = pollFds[index].fd
+                let revents = pollFds[index].revents
+                guard fd >= 0, revents != 0 else { continue }
+                pollFds[index].revents = 0
+
+                if isIcmpEntry[index] {
+                    if (revents & Int16(POLLIN)) != 0,
+                       receiveValidICMPEchoReply(
+                           fd: fd,
+                           expectedSource: targetInAddr,
+                           expectedSequence: icmpSequence
+                       ) {
+                        return true
+                    }
+                    if (revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        pollFds[index].fd = -1
+                        activeCount -= 1
+                    }
+                } else {
+                    var soError: Int32 = 0
+                    var errLen = socklen_t(MemoryLayout<Int32>.size)
+                    let optResult = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &errLen)
+                    if optResult == 0 && (soError == 0 || soError == ECONNREFUSED) {
+                        return true
+                    }
+                    // 该端口已明确失败（如 EHOSTUNREACH / EHOSTDOWN），从后续 poll 中移除避免空转
+                    pollFds[index].fd = -1
+                    activeCount -= 1
+                }
+            }
+        }
+
+        return false
+    }
+
+    private static func setNonBlocking(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+    }
+
+    private static func bindToInterfaceIfAvailable(_ fd: Int32, index: UInt32?) {
+        guard let index, index > 0 else { return }
+        var ifIndex = index
+        _ = setsockopt(
+            fd,
+            IPPROTO_IP,
+            IP_BOUND_IF,
+            &ifIndex,
+            socklen_t(MemoryLayout<UInt32>.size)
+        )
+    }
+
+    private static func startNonBlockingICMPProbe(
+        targetAddr: in_addr,
+        identifier: UInt16,
+        sequence: UInt16,
+        boundInterfaceIndex: UInt32?
+    ) -> Int32? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+        guard fd >= 0 else { return nil }
+
+        setNonBlocking(fd)
+        bindToInterfaceIfAvailable(fd, index: boundInterfaceIndex)
+
+        var packet: [UInt8] = [
+            8, 0, // ICMP Type=8 (Echo Request), Code=0
+            0, 0, // Checksum 占位
+            UInt8((identifier >> 8) & 0xFF), UInt8(identifier & 0xFF),
+            UInt8((sequence >> 8) & 0xFF), UInt8(sequence & 0xFF),
+            0x57, 0x4F, 0x4C, 0x50, 0x52, 0x4F, 0x42, 0x45 // "WOLPROBE"
+        ]
+        let checksum = internetChecksum(packet)
+        packet[2] = UInt8((checksum >> 8) & 0xFF)
+        packet[3] = UInt8(checksum & 0xFF)
+
+        var destAddr = sockaddr_in()
+        destAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        destAddr.sin_family = sa_family_t(AF_INET)
+        destAddr.sin_port = 0
+        destAddr.sin_addr = targetAddr
+
+        let sent = packet.withUnsafeBytes { rawBuf in
+            withUnsafePointer(to: &destAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    sendto(
+                        fd,
+                        rawBuf.baseAddress,
+                        packet.count,
+                        0,
+                        sockPtr,
+                        socklen_t(MemoryLayout<sockaddr_in>.size)
+                    )
+                }
+            }
+        }
+
+        guard sent == packet.count else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private static func receiveValidICMPEchoReply(
+        fd: Int32,
+        expectedSource: in_addr,
+        expectedSequence: UInt16
+    ) -> Bool {
+        var buffer = [UInt8](repeating: 0, count: 256)
+        var senderAddr = sockaddr_in()
+        var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+
+        let bytesRead = withUnsafeMutablePointer(to: &senderAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                recvfrom(fd, &buffer, buffer.count, 0, sockPtr, &senderLen)
+            }
+        }
+
+        guard bytesRead >= 8,
+              senderAddr.sin_addr.s_addr == expectedSource.s_addr else {
+            return false
+        }
+
+        let offset: Int
+        if bytesRead >= 28 && (buffer[0] >> 4) == 4 {
+            let ipHeaderLen = Int(buffer[0] & 0x0F) * 4
+            offset = (ipHeaderLen >= 20 && bytesRead >= ipHeaderLen + 8) ? ipHeaderLen : 0
+        } else {
+            offset = 0
+        }
+
+        let icmpType = buffer[offset]
+        let icmpCode = buffer[offset + 1]
+        let replySeq = (UInt16(buffer[offset + 6]) << 8) | UInt16(buffer[offset + 7])
+        return icmpType == 0 && icmpCode == 0 && replySeq == expectedSequence
+    }
+
+    private static func internetChecksum(_ bytes: [UInt8]) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = 0
+        while i + 1 < bytes.count {
+            sum += (UInt32(bytes[i]) << 8) | UInt32(bytes[i + 1])
+            i += 2
+        }
+        if i < bytes.count {
+            sum += UInt32(bytes[i]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        return ~UInt16(sum & 0xFFFF)
     }
 }

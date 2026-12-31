@@ -77,13 +77,10 @@ enum ConnectionState: Equatable {
         switch self {
         case .disconnected:
             return "未连接"
-        case .connecting(let host):
-            return "正在连接 \(host)..."
-        case .connected(let host, let displayName):
-            if displayName.isEmpty || displayName == host {
-                return "已连接 \(host)"
-            }
-            return "\(displayName) (\(host))"
+        case .connecting:
+            return "正在连接…"
+        case .connected:
+            return "已连接"
         case .failed(let message):
             return message
         }
